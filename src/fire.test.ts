@@ -25,11 +25,8 @@ describe('fireRoutine', () => {
   });
 
   it('answers a refusal with its status and the first 500 characters of its body', async () => {
-    const fetchImpl = vi.fn(async () => new Response('x'.repeat(600), {status: 429}));
-    const result = await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch);
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(429);
-    expect(result.error).toHaveLength(500);
+    const fetchImpl = vi.fn(async () => new Response('a'.repeat(500) + 'b'.repeat(100), {status: 429}));
+    expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: false, status: 429, error: 'a'.repeat(500)});
   });
 
   it('answers status 0 when the request throws', async () => {
