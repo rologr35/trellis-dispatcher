@@ -39,10 +39,15 @@ describe('fireRoutine', () => {
     expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: false, status: 0, error: 'Error: network down'});
   });
 
-  it('answers status 0 when an accepted body is not JSON', async () => {
-    const fetchImpl = vi.fn(async () => new Response('not json', {status: 200}));
-    const result = await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch);
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(0);
+  it('answers ok when an accepted body is empty or not JSON: the run started', async () => {
+    for(const body of ['', 'not json', 'null']) {
+      const fetchImpl = vi.fn(async () => new Response(body, {status: 200}));
+      expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});
+    }
+  });
+
+  it('leaves out a session URL that is not a string', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({claude_code_session_url: 42}), {status: 200}));
+    expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});
   });
 });

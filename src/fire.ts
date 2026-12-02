@@ -37,11 +37,10 @@ export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl
         error: body.slice(0, 500)
       };
     }
-    const parsed = JSON.parse(body) as {claude_code_session_url?: string;};
     return {
       ok: true,
       status: response.status,
-      sessionUrl: parsed.claude_code_session_url
+      sessionUrl: sessionUrlOf(body)
     };
   } catch(err) {
     return {
@@ -49,5 +48,20 @@ export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl
       status: 0,
       error: String(err)
     };
+  }
+}
+
+/**
+ * The session URL an accepted fire answers. The run started whatever the body says, so a body that
+ * is empty, not JSON or without a string URL leaves the URL out and is never read as a refusal.
+ * @param body - The body of the accepted response
+ * @returns The URL, or undefined
+ */
+function sessionUrlOf(body: string): string | undefined {
+  try {
+    const parsed = JSON.parse(body) as {claude_code_session_url?: unknown;} | null;
+    return typeof parsed?.claude_code_session_url === 'string' ? parsed.claude_code_session_url : undefined;
+  } catch {
+    return undefined;
   }
 }

@@ -129,7 +129,7 @@ No gates: `[gate "<name>"]` in `trellis.config` declares them.
 
 ## Layout
 
-- `src/`: the TypeScript sources, one module per subpath of `package.json` `exports`, each with its `*.test.ts` beside it. No build step: a consumer compiles them from `node_modules`.
+- `src/`: the TypeScript sources, one module per subpath of `package.json` `exports`, each module with behaviour with its `*.test.ts` beside it (a file of constants alone, as `src/time.ts`, has none). No build step: a consumer compiles them from `node_modules`.
 - `src/github/`: the GitHub adapter (the webhook parser and the REST client).
 - `src/testing/`: the fakes and builders a consumer's suite imports (`trellis-dispatcher/testing`).
 - `migrations/`: the D1 migrations of the core, which a consumer copies into its own directory.
