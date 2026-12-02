@@ -50,4 +50,21 @@ describe('fireRoutine', () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({claude_code_session_url: 42}), {status: 200}));
     expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});
   });
+  it('answers ok when the body of an accepted fire fails to read', async () => {
+    const response = new Response('{}', {status: 200});
+    response.text = async () => {
+      throw new Error('connection reset');
+    };
+    const fetchImpl = vi.fn(async () => response);
+    expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});
+  });
+
+  it('keeps the status of a refusal whose body fails to read, or is empty', async () => {
+    const response = new Response('', {status: 503});
+    response.text = async () => {
+      throw new Error('connection reset');
+    };
+    expect(await fireRoutine(target, '#12', (async () => response) as unknown as typeof fetch)).toEqual({ok: false, status: 503, error: 'HTTP 503'});
+    expect(await fireRoutine(target, '#12', (async () => new Response('', {status: 401})) as unknown as typeof fetch)).toEqual({ok: false, status: 401, error: 'HTTP 401'});
+  });
 });

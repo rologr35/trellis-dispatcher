@@ -19,8 +19,9 @@ export interface FireResult {
  * @returns Whether the run started, and its session URL
  */
 export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl: typeof fetch): Promise<FireResult> {
+  let response: Response;
   try {
-    const response = await fetchImpl(target.url, {
+    response = await fetchImpl(target.url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${target.token}`,
@@ -29,19 +30,6 @@ export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl
       },
       body: JSON.stringify({text})
     });
-    const body = await response.text();
-    if(!response.ok) {
-      return {
-        ok: false,
-        status: response.status,
-        error: body.slice(0, 500)
-      };
-    }
-    return {
-      ok: true,
-      status: response.status,
-      sessionUrl: sessionUrlOf(body)
-    };
   } catch(err) {
     return {
       ok: false,
@@ -49,6 +37,20 @@ export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl
       error: String(err)
     };
   }
+  // The status decides: a body that fails to read never turns an answer into status 0.
+  const body = await response.text().catch(() => '');
+  if(!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      error: body.slice(0, 500) || `HTTP ${response.status}`
+    };
+  }
+  return {
+    ok: true,
+    status: response.status,
+    sessionUrl: sessionUrlOf(body)
+  };
 }
 
 /**
