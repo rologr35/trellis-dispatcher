@@ -1,0 +1,29 @@
+# The project's calls to the workflows of trellis, pinned to the sha of .trellis/VERSION: the check of
+# an open pull request, which requires that sha, and the close of the issue of a merged one. `edited`
+# reruns the check when the body changes, so a **Setback** (es: **Retroceso**) added later is read.
+name: trellis
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, closed]
+
+jobs:
+  trellis:
+    if: github.event.action != 'closed'
+    uses: rologr35/trellis/.github/workflows/consumer-check.yml@3827435665f8b65f892b9fcbc1c9a8bef6fada4a
+    with:
+      trellis-ref: 3827435665f8b65f892b9fcbc1c9a8bef6fada4a
+      trellis-repo: rologr35/trellis
+    permissions:
+      contents: read
+      pull-requests: write
+  closed:
+    if: github.event.action == 'closed' && github.event.pull_request.merged
+    uses: rologr35/trellis/.github/workflows/consumer-closed.yml@3827435665f8b65f892b9fcbc1c9a8bef6fada4a
+    with:
+      trellis-ref: 3827435665f8b65f892b9fcbc1c9a8bef6fada4a
+      trellis-repo: rologr35/trellis
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read

@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "model": "opus",
+  "effortLevel": "high",
+  "env": {
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(trellis *)",
+      "EnterWorktree",
+      "Bash(git worktree list*)",
+      "Bash(git merge origin/main)",
+      "Bash(git merge --abort)",
+      "Bash(gh pr merge *)"
+    ],
+    "deny": [
+      "Bash(git reset --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git restore *)",
+      "Bash(git clean *)",
+      "Edit(/.trellis/**)",
+      "Bash(git push * main)",
+      "Bash(git push * main *)",
+      "Bash(git push * +main)",
+      "Bash(git push * +main *)",
+      "Bash(git push * refs/heads/main)",
+      "Bash(git push * refs/heads/main *)",
+      "Bash(git push * +refs/heads/main)",
+      "Bash(git push * +refs/heads/main *)",
+      "Bash(git push *:main)",
+      "Bash(git push *:main *)",
+      "Bash(git push *:refs/heads/main)",
+      "Bash(git push *:refs/heads/main *)",
+      "Bash(git -C * push * main)",
+      "Bash(git -C * push * main *)",
+      "Bash(git -C * push * +main)",
+      "Bash(git -C * push * +main *)",
+      "Bash(git -C * push * refs/heads/main)",
+      "Bash(git -C * push * refs/heads/main *)",
+      "Bash(git -C * push * +refs/heads/main)",
+      "Bash(git -C * push * +refs/heads/main *)",
+      "Bash(git -C * push *:main)",
+      "Bash(git -C * push *:main *)",
+      "Bash(git -C * push *:refs/heads/main)",
+      "Bash(git -C * push *:refs/heads/main *)",
+      "mcp__github__merge_pull_request",
+      "mcp__github__enable_pr_auto_merge",
+      "mcp__github__push_files",
+      "mcp__github__create_or_update_file",
+      "mcp__github__delete_file"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.trellis/hooks/guard-git.sh"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.trellis/hooks/waiting.sh"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.trellis/bin/trellis setup --quiet"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+#
+# trellis: the command line of the plugin. Each subcommand is a script of scripts/ or hygiene/.
+#
+#   trellis config get <key> | all <key> | list | subsections <section> | unknown | invalid
+#   trellis doctor                          diagnosis (the check of the project aside, read-only), FAIL exits 1
+#   trellis sync                            rewrites the generated blocks and the generated deny
+#   trellis update <tag|sha>                writes the project's copy of trellis
+#   trellis verify [--staged | --upstream] [--ref <sha>]
+#   trellis hygiene [--staged] [--freeze]   the contract of the instruction files
+#   trellis setup [--quiet | --newer]       core.hooksPath and the PATH of a session, a newer version
+#   trellis worktree add <n> <slug> [--resume] | prune
+#   trellis ratchet [--base <ref>] [--allow-loosen]
+#   trellis measure [<name>]                the [ratchet] sections, each against its limit
+#   trellis pr-check --body <file> [--issue <n>] | --commit <file> [--issue <n>] | --has-setback --body <file>
+#   trellis issue check --body <file> | check <n> [--print]
+#   trellis issue gates <n>                 the gates the branch touches and the plan does not name
+#   trellis issue claim <n> [--unattended] [--resume]
+#   trellis issue stop <n> --body-file <file>
+#   trellis issue create --title <t> --body-file <file> [--class S|M|L]
+#   trellis issue follow-up --title <t> --body-file <file> --search <words> --checked <sha>
+#                           [--reopen <date> | --when <fact>] [--approved]
+#   trellis issue close <pr> [--done]
+#   trellis lesson --title <t> --body-file <file> --search <words> [--issue <n> [--reopen]]
+#                  [--approved <digest>]
+#   trellis private-names (--staged | --file <file> | --text <text>)...
+#   trellis waiting [--follow]              the last wait of each session of this clone, 24 hours
+#   trellis check                           runs [command] check in order, fail-fast
+#
+# The plugin's bin/ is on the PATH of Claude's Bash tool only; a person, a git hook or a hook of the
+# plugin calls this file by its path.
+
+set -uo pipefail
+
+# Resolved through symlinks: a person may link this file into a folder of their PATH.
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+TRELLIS_ROOT="$(cd "$(dirname "$self")/.." && pwd)"
+export TRELLIS_ROOT
+
+usage() {
+  sed -n '3,28p' "$self" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+[ $# -gt 0 ] || usage
+sub="$1"
+shift
+
+# A config that does not parse stops every subcommand but the doctor, which reports it.
+case "$sub" in
+  doctor | -h | --help | help) ;;
+  *)
+    # shellcheck source=../lib/config.sh
+    . "$TRELLIS_ROOT/lib/config.sh"
+    tc_check || exit 3
+    ;;
+esac
+
+case "$sub" in
+  config)
+    # shellcheck source=../lib/config.sh
+    . "$TRELLIS_ROOT/lib/config.sh"
+    action="${1:-}"
+    case "$action" in
+      get) [ $# -eq 2 ] || usage; tc_get "$2" ;;
+      all) [ $# -eq 2 ] || usage; tc_all "$2" ;;
+      list) tc_list ;;
+      subsections) [ $# -eq 2 ] || usage; tc_subsections "$2" ;;
+      unknown) tc_unknown ;;
+      invalid) tc_invalid ;;
+      *) usage ;;
+    esac
+    ;;
+  doctor) exec bash "$TRELLIS_ROOT/scripts/doctor.sh" "$@" ;;
+  sync) exec bash "$TRELLIS_ROOT/scripts/sync.sh" "$@" ;;
+  update) exec bash "$TRELLIS_ROOT/scripts/update.sh" "$@" ;;
+  verify) exec node "$TRELLIS_ROOT/scripts/verify.mjs" "$@" ;;
+  hygiene) exec node "$TRELLIS_ROOT/hygiene/hygiene.mjs" "$@" ;;
+  setup) exec bash "$TRELLIS_ROOT/scripts/setup.sh" "$@" ;;
+  worktree)
+    action="${1:-}"
+    [ $# -gt 0 ] && shift
+    case "$action" in
+      add) exec bash "$TRELLIS_ROOT/scripts/worktree-add.sh" "$@" ;;
+      prune) exec bash "$TRELLIS_ROOT/scripts/worktree-prune.sh" "$@" ;;
+      *) usage ;;
+    esac
+    ;;
+  ratchet) exec bash "$TRELLIS_ROOT/scripts/ratchet.sh" "$@" ;;
+  measure) exec bash "$TRELLIS_ROOT/scripts/measure.sh" "$@" ;;
+  pr-check) exec bash "$TRELLIS_ROOT/scripts/pr-check.sh" "$@" ;;
+  lesson) exec bash "$TRELLIS_ROOT/scripts/lesson.sh" "$@" ;;
+  private-names) exec bash "$TRELLIS_ROOT/scripts/private-names.sh" "$@" ;;
+  waiting) exec bash "$TRELLIS_ROOT/scripts/waiting.sh" "$@" ;;
+  issue) exec bash "$TRELLIS_ROOT/scripts/issue.sh" "$@" ;;
+  check) exec bash "$TRELLIS_ROOT/scripts/check.sh" "$@" ;;
+  -h | --help | help) usage ;;
+  *) printf 'trellis: unknown subcommand %s\n' "$sub" >&2; usage ;;
+esac
