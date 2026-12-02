@@ -1,0 +1,117 @@
+# The keys trellis.config accepts, one per line: <key>|<kind>|<default>.
+#
+# kind is single (one value) or multi (a list, written as the key repeated). A single key whose values
+# are a closed set has kind enum:<a>,<b>,...: it reads as single, and this is the one place that lists
+# the accepted values, which `trellis doctor` checks the file against. The readers compare the
+# rung booleans to the literal false, so yes, on and 1 are not accepted spellings of true. A key whose middle part
+# is * belongs to a named subsection: [command "analyze"] run = ... is command.analyze.run. A multi
+# key with defaults repeats the line once per default value; setting the key in the config replaces
+# all of them. Any key of trellis.config that is not here is a FAIL of `trellis doctor`.
+#
+# This file is the one source of the keys and their defaults: lib/config.sh reads it, and so does
+# everything that reads the config through `trellis config`.
+
+project.name|single|
+project.locale|enum:en,es|en
+project.public|enum:true,false|false
+
+trellis.upstream|single|rologr35/trellis
+# The skills and agents of trellis the project does without, by the name they have in it (trellis-work).
+copy.without|multi|
+
+git.releaseBranch|single|main
+git.integrationBranch|single|develop
+git.issueBranch|single|^[0-9]+-[a-z0-9-]+$
+git.protected|multi|main
+git.protected|multi|develop
+git.assistantMayMergeInto|multi|develop
+git.hooksPath|single|.githooks
+# The command a session is told to create a worktree with. It takes `<n> <slug>`, and `--resume` after
+# them for a branch that is already on origin, and the last line it prints is the path.
+git.worktreeAdd|single|trellis worktree add
+
+tracker.kind|enum:github,none|github
+# Regular expressions of JavaScript: a command of the session one of them matches is a search of the
+# backlog, besides the two of the guard. lib/search.mjs says which value is none.
+tracker.search|multi|
+# The gh account that sees the repository of origin, when its owner is no account (an organization).
+tracker.account|single|
+
+pr.section|multi|
+pr.action|multi|
+
+style.bareReference|enum:refuse,allow|refuse
+
+issue.class|enum:line,label|line
+
+autonomy.level|enum:careful,balanced,autonomous|careful
+
+workspace.kind|enum:flutter,dart,node,other|flutter
+workspace.manifest|multi|package.json
+workspace.manifest|multi|pubspec.yaml
+workspace.package|multi|
+workspace.notPackage|multi|
+
+toolchain.require|multi|
+toolchain.envFile|multi|
+
+command.check|multi|
+command.secretScan|single|
+command.install|single|
+# The command hooks/waiting.sh runs when a session waits for a person, with the wait in TRELLIS_WAIT_*.
+command.notify|single|
+command.pullRequestCheck|single|
+command.issueCheck|single|
+command.commitCheck|single|
+# The checks of the project that `trellis doctor` runs after its own.
+command.doctorCheck|single|
+command.*.run|single|
+command.*.description|single|
+command.*.ci|single|
+command.*.ciInstall|single|
+
+rung.*.command|single|
+rung.*.agent|enum:true,false|true
+rung.*.pr|enum:true,false|true
+rung.*.proves|single|
+rung.*.offUntil|single|
+
+gate.*.paths|multi|
+gate.*.reason|single|
+
+hygiene.rootLimit|single|24576
+hygiene.nestedLimit|single|20480
+hygiene.ruleLimit|single|24576
+hygiene.rulesTotalLimit|single|102400
+hygiene.keepRef|multi|
+hygiene.namedElsewhere|multi|
+hygiene.mustNotLoad|multi|
+hygiene.namedExt|multi|
+hygiene.frozen|multi|
+
+ratchets.suppression|multi|eslint-disable
+ratchets.suppression|multi|@ts-ignore
+ratchets.suppression|multi|@ts-expect-error
+ratchets.suppression|multi|\b(?:it|test|describe)\.(?:skip|only|todo)\(
+ratchets.suppression|multi|//\s*ignore(?:_for_file)?:
+ratchets.suppression|multi|\bskip:\s*(?:true|['"])
+ratchets.suppression|multi|\bsolo:\s*true
+ratchets.testFile|multi|_test\.dart$
+ratchets.testFile|multi|\.(?:test|spec|itest)\.(?:ts|tsx|js|jsx|mjs|cjs)$
+ratchets.testFile|multi|\.test\.sh$
+ratchets.lintConfig|multi|analysis_options.yaml
+ratchets.lintConfig|multi|eslint.config.mjs
+ratchets.lintConfig|multi|eslint.config.js
+ratchets.lintConfig|multi|eslint.config.cjs
+
+# A ratchet the project declares, read by `trellis measure` and judged by `trellis ratchet`: run is a
+# command whose last line is an integer, exactly one of max (a ceiling) or min (a floor) is its limit,
+# and watch names the files the measurement reads (globs of lib/glob.mjs).
+ratchet.*.run|single|
+ratchet.*.max|single|
+ratchet.*.min|single|
+ratchet.*.watch|multi|
+
+models.model|single|
+models.effortLevel|single|
+models.autoCompactWindow|single|

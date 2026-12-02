@@ -1,0 +1,31 @@
+{
+  "name": "trellis-dispatcher",
+  "version": "0.0.0",
+  "description": "The dispatcher of trellis: fires a routine when an issue is labelled, logs it, and closes the fire from what GitHub says.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./fire": "./src/fire.ts",
+    "./signature": "./src/signature.ts",
+    "./time": "./src/time.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src eslint.config.mjs vitest.config.ts",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "^4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^4.1.12"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}
