@@ -98,9 +98,18 @@ describe('readConfig', () => {
     ['start', {start: 'always'}],
     ['marks.stop', {marks: {stop: []}}],
     ['trustedAssociations', {trustedAssociations: 'OWNER'}],
-    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: 5}}],
     ['timings.maxRetries', {timings: {maxRetries: 0}}],
-    ['timings.retries', {timings: {retries: 3}}]
+    ['timings.retries', {timings: {retries: 3}}],
+    ['timings', {timings: 'abc'}],
+    ['marks', {marks: ['x']}],
+    ['pullRequest', {pullRequest: 'yes'}],
+    ['sessionComment', {sessionComment: 'false'}],
+    ['pullRequest.closeDeclared', {pullRequest: {closeDeclared: 'no'}}],
+    ['pullRequest.closeOn.opened', {pullRequest: {closeOn: {opened: 1}}}],
+    ['pullRequest.closeOn.label', {pullRequest: {closeOn: {label: 5}}}],
+    ['pullRequest.closeOn', {pullRequest: {closeOn: true}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '[bad'}}]
   ])('refuses an optional key of the wrong shape, naming it: %s', (key, over) => {
     expect(readConfig({...REQUIRED, ...over})).toEqual({invalid: [key]});
   });
@@ -109,11 +118,20 @@ describe('readConfig', () => {
 describe('trellisPreset', () => {
   it('maps the three keys of trellis.config', () => {
     const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^issue-[0-9]+$', 'project.locale': 'es'});
-    expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: /^issue-[0-9]+$/}});
+    expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: '^issue-[0-9]+$'}});
+  });
+
+  it('compiles an issue branch given as text, as trellisPreset passes it', () => {
+    expect(valid({...REQUIRED, pullRequest: {issueBranch: '^issue-[0-9]+$'}}).pullRequest.issueBranch).toEqual(/^issue-[0-9]+$/);
+  });
+
+  it('passes on a locale or an issue branch trellis.config got wrong, which readConfig then names', () => {
+    const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '[bad', 'project.locale': 'ES'});
+    expect(readConfig({...REQUIRED, ...preset, labels: {...preset.labels, notReady: ['not-ready']}})).toEqual({invalid: ['locale', 'pullRequest.issueBranch']});
   });
 
   it('falls back to the defaults of trellis for the branch and the locale', () => {
-    expect(trellisPreset({'autonomy.runLabel': 'autonomy-run'})).toEqual({locale: 'en', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: /^[0-9]+-[a-z0-9-]+$/}});
+    expect(trellisPreset({'autonomy.runLabel': 'autonomy-run'})).toEqual({locale: 'en', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: '^[0-9]+-[a-z0-9-]+$'}});
   });
 
   it('merges into an input readConfig accepts, the consumer adding what trellis does not say', () => {

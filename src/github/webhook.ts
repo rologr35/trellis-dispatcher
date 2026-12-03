@@ -7,6 +7,12 @@ import {hmacHex, timingSafeEqual} from '../signature';
  * delivery the login of whoever caused it.
  */
 
+/** A repository, as the configuration names it. */
+export interface Repository {
+  owner: string;
+  name: string;
+}
+
 /** Who wrote a text, and how GitHub relates them to the repository. */
 export interface Author {
   /** The login, empty when the delivery did not say. */
@@ -142,13 +148,13 @@ interface PullRequestEventPayload {
 const STATE_ACTIONS = ['opened', 'reopened', 'edited', 'closed'] as const;
 
 /**
- * What a pull request body declares it closes, in the form GitHub itself reads. Only the `#n` form:
- * any other tracker's reference is moved by its own integration.
+ * What a pull request body declares it closes, in the forms GitHub itself reads: `#n`,
+ * `owner/name#n` and the issue's URL. Any other tracker's reference is moved by its own integration.
  */
-const CLOSES_ISSUE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(\d+)\b/gi;
+const CLOSES_ISSUE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/|(?:([\w.-]+)\/([\w.-]+))?#)(\d+)\b/gi;
 
-/** The leading number of a branch, which is the issue it delivers. */
-const LEADING_NUMBER = /^(\d+)/;
+/** The first number of a branch, which is the issue it delivers. */
+const FIRST_NUMBER = /\d+/;
 
 /**
  * Checks the `X-Hub-Signature-256` header GitHub signs every delivery with. An empty secret checks
@@ -201,7 +207,7 @@ function parseLabelChange(payload: unknown, action: 'labeled' | 'unlabeled', cla
     label: label.name,
     issue: issue.number,
     open: issue.state === 'open',
-    assigned: (issue.assignees ?? []).length > 0,
+    assigned: Array.isArray(issue.assignees) && issue.assignees.length > 0,
     labels: names,
     classes: names.filter(name => classes.includes(name)),
     author: authorOf(issue.user, issue.author_association),
@@ -269,9 +275,10 @@ export function parsePullRequestLabeled(payload: unknown): LabeledPullRequest | 
  * it merged, the issue its head branch delivers and the issues its body declares it closes.
  * @param payload - The parsed delivery body
  * @param issueBranch - The shape of a branch an issue is worked on
+ * @param repository - The repository the dispatcher serves, whose issues a body may spell out
  * @returns The closed pull request, or null for any other delivery
  */
-export function parseMergedChild(payload: unknown, issueBranch: RegExp): MergedChild | null {
+export function parseMergedChild(payload: unknown, issueBranch: RegExp, repository: Repository): MergedChild | null {
   if(!isObject(payload)) return null;
   const {action, pull_request: pull} = payload as PullRequestEventPayload;
   if(action !== 'closed' || typeof pull?.number !== 'number') return null;
@@ -280,7 +287,7 @@ export function parseMergedChild(payload: unknown, issueBranch: RegExp): MergedC
     merged: pull.merged === true,
     base: stringOf(pull.base?.ref),
     child: branchIssue(stringOf(pull.head?.ref), issueBranch),
-    closes: closesIssues(stringOf(pull.body)),
+    closes: closesIssues(stringOf(pull.body), repository),
     ...typeof pull.merged_at === 'string' ? {mergedAt: pull.merged_at} : {}
   };
 }
@@ -307,25 +314,33 @@ export function parsePullRequestState(payload: unknown): PullRequestState | null
 }
 
 /**
- * The issues a pull request body declares it closes, deduplicated.
+ * The issues of the repository a pull request body declares it closes, deduplicated.
  * @param body - The pull request's body
+ * @param repository - The repository the dispatcher serves
  * @returns The issue numbers, in the order the body names them
  */
-export function closesIssues(body: string): number[] {
-  return [...new Set([...body.matchAll(CLOSES_ISSUE)].map(match => Number(match[1])))];
+export function closesIssues(body: string, repository: Repository): number[] {
+  const own = `${repository.owner}/${repository.name}`.toLowerCase();
+  const issues = [...body.matchAll(CLOSES_ISSUE)]
+    .filter(([, urlOwner, urlName, owner, name]) => {
+      const named = urlOwner ?? owner;
+      return named === undefined || `${named}/${urlName ?? name}`.toLowerCase() === own;
+    })
+    .map(match => Number(match[5]));
+  return [...new Set(issues)];
 }
 
 /**
- * The issue a branch delivers: its leading number, when the branch has the shape of the
- * configuration.
+ * The issue a branch delivers: its first number, when the branch has the shape of the
+ * configuration (trellis's default, `<n>-<slug>`, starts with it).
  * @param branch - The head branch
  * @param issueBranch - The shape of a branch an issue is worked on (trellis: `git.issueBranch`)
  * @returns The issue number, or null for a branch of another shape
  */
 export function branchIssue(branch: string, issueBranch: RegExp): number | null {
   if(!new RegExp(issueBranch.source, issueBranch.flags.replaceAll(/[gy]/g, '')).test(branch)) return null;
-  const match = LEADING_NUMBER.exec(branch);
-  return match ? Number(match[1]) : null;
+  const match = FIRST_NUMBER.exec(branch);
+  return match ? Number(match[0]) : null;
 }
 
 /**
@@ -333,8 +348,8 @@ export function branchIssue(branch: string, issueBranch: RegExp): number | null 
  * @param labels - The labels as the delivery carried them
  * @returns The names
  */
-function labelNames(labels: {name?: unknown;}[] | undefined): string[] {
-  return (labels ?? []).map(each => each.name).filter((name): name is string => typeof name === 'string');
+function labelNames(labels: unknown): string[] {
+  return (Array.isArray(labels) ? labels : []).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string');
 }
 
 function authorOf(user: UserPayload | undefined, association: unknown): Author {

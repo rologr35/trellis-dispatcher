@@ -84,7 +84,8 @@ export function dependenciesOf(issue: Authored, comments: readonly Authored[], c
 
 /**
  * What to do with an issue whose dependencies were just evaluated: put the run label on it, which
- * the dispatcher then fires as any other; hand it to a person, because a human-only class takes the
+ * the dispatcher then fires as any other (whether it does so itself or only alerts is `start`, the
+ * caller's to read); hand it to a person, because a human-only class takes the
  * label only from a person, an issue with the human label never runs alone and neither does an
  * issue without exactly one class; or nothing, with the reason for the log.
  * @param issue - The issue as GitHub answered it
@@ -97,6 +98,8 @@ export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (numbe
   if(stillOpen.length > 0) {
     return {act: 'none', reason: `waiting for ${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
   }
+  if(!issue.open) return {act: 'none', reason: 'closed'};
+  if(issue.pull) return {act: 'none', reason: 'a pull request'};
   if(issue.assigned) return {act: 'none', reason: 'assigned'};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
   const held = notReady.find(label => issue.labels.includes(label));

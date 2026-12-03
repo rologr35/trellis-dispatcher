@@ -134,7 +134,7 @@ describe('the GitHub client of the dispatcher', () => {
     fetchMock.mockImplementation(async () => Response.json(Array.from({length: 100}, () => ({body: 'x'}))));
     const read = await api.comments(12);
     expect(read).toMatchObject({ok: false, error: 'more than 1000 comments'});
-    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock).toHaveBeenCalledTimes(11);
   });
 
   it('searches its repository only, and marks a pull request the search answered as such', async () => {
@@ -185,6 +185,35 @@ describe('the GitHub client of the dispatcher', () => {
     };
     fetchMock.mockResolvedValueOnce(broken);
     expect(await api.issue(12)).toEqual({ok: false, status: 200, error: 'unreadable body: Error: connection reset'});
+  });
+
+  it('reads a payload of an unexpected shape as its empty values, never throwing', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({number: 1, assignees: {login: 'a'}, labels: [null]}));
+    const read = await api.issue(1);
+    expect(read).toMatchObject({ok: true, data: {assignees: [], assigned: false, labels: []}});
+    fetchMock.mockResolvedValueOnce(Response.json({items: 'none'}));
+    expect(await api.search('x')).toEqual({ok: true, status: 200, data: []});
+    fetchMock.mockResolvedValueOnce(Response.json([null, {body: 'x'}]));
+    expect((await api.comments(1)).data?.map(each => each.body)).toEqual(['', 'x']);
+  });
+
+  it('never reads a rate limit as a bad token', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('You have exceeded a secondary rate limit', {status: 403}));
+    expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
+    fetchMock.mockResolvedValueOnce(new Response('{}', {status: 403, headers: {'x-ratelimit-remaining': '0'}}));
+    expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
+    fetchMock.mockResolvedValueOnce(new Response('{}', {status: 403, headers: {'retry-after': '60'}}));
+    expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
+    fetchMock.mockResolvedValueOnce(new Response('Bad credentials', {status: 401}));
+    expect((await api.addLabel(1, 'x')).invalidCredential).toBe(true);
+  });
+
+  it('reads a thread of exactly a thousand comments whole', async () => {
+    let page = 0;
+    fetchMock.mockImplementation(async () => Response.json(++page <= 10 ? Array.from({length: 100}, () => ({body: 'x'})) : []));
+    const read = await api.comments(12);
+    expect(read.ok).toBe(true);
+    expect(read.data).toHaveLength(1000);
   });
 
   it('answers a write GitHub accepted with no body', async () => {

@@ -15,6 +15,7 @@ import {
 
 const CLASSES = ['S', 'M', 'L'];
 const ISSUE_BRANCH = /^[0-9]+-[a-z0-9-]+$/;
+const REPOSITORY = {owner: 'owner', name: 'repo'};
 
 /**
  * An `issues` delivery that changed a label.
@@ -151,13 +152,13 @@ describe('a pull request', () => {
     expect(parseMergedChild({
       action: 'closed',
       pull_request: {number: 20, merged: true, merged_at: '2026-12-01T10:00:00Z', body: 'Closes #12\nfixes #13, Closes #12', head: {ref: '12-fix'}, base: {ref: 'main'}}
-    }, ISSUE_BRANCH)).toEqual({pull: 20, merged: true, base: 'main', child: 12, closes: [12, 13], mergedAt: '2026-12-01T10:00:00Z'});
+    }, ISSUE_BRANCH, REPOSITORY)).toEqual({pull: 20, merged: true, base: 'main', child: 12, closes: [12, 13], mergedAt: '2026-12-01T10:00:00Z'});
   });
 
   it('reads a pull request closed without merging, from a branch of another shape', () => {
-    expect(parseMergedChild({action: 'closed', pull_request: {number: 21, merged: false, head: {ref: 'feature/x'}}}, ISSUE_BRANCH))
+    expect(parseMergedChild({action: 'closed', pull_request: {number: 21, merged: false, head: {ref: 'feature/x'}}}, ISSUE_BRANCH, REPOSITORY))
       .toEqual({pull: 21, merged: false, base: '', child: null, closes: []});
-    expect(parseMergedChild({action: 'opened', pull_request: {number: 21}}, ISSUE_BRANCH)).toBeNull();
+    expect(parseMergedChild({action: 'opened', pull_request: {number: 21}}, ISSUE_BRANCH, REPOSITORY)).toBeNull();
   });
 
   it.each<[string, boolean, string]>([
@@ -182,7 +183,9 @@ describe('the issue of a branch', () => {
     ['feature/12-fix', ISSUE_BRANCH, null],
     ['12_fix', ISSUE_BRANCH, null],
     ['main', ISSUE_BRANCH, null],
-    ['7-x', /^\d+-/g, 7]
+    ['7-x', /^\d+-/g, 7],
+    ['issue-12', /^issue-\d+$/, 12],
+    ['issue-12-v2', /^issue-\d+/, 12]
   ])('reads %s under %s as %s', (branch, shape, expected) => {
     expect(branchIssue(branch, shape)).toBe(expected);
     expect(branchIssue(branch, shape)).toBe(expected);
@@ -191,6 +194,10 @@ describe('the issue of a branch', () => {
 
 describe('closesIssues', () => {
   it('reads the forms GitHub reads, deduplicated, and nothing else', () => {
-    expect(closesIssues('Closes #1, resolved: #2\nFixes #3 and #4\nSee #5\nPart of #6\nCloses owner/other#7')).toEqual([1, 2, 3]);
+    expect(closesIssues('Closes #1, resolved: #2\nFixes #3 and #4\nSee #5\nPart of #6\nCloses owner/other#7', REPOSITORY)).toEqual([1, 2, 3]);
+  });
+
+  it('reads a reference that spells out its own repository, or its issue URL, and no other repository', () => {
+    expect(closesIssues('Closes owner/repo#8\nFixes https://github.com/owner/repo/issues/9\nCloses other/repo#10\nCloses https://github.com/other/repo/issues/11', REPOSITORY)).toEqual([8, 9]);
   });
 });

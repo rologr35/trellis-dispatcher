@@ -24,7 +24,7 @@ export interface GithubResult<T> {
   status: number;
   data?: T;
   error?: string;
-  /** A 401 or a 403: the token expired or lost a permission, never any other failure. */
+  /** A 401, or a 403 that is not a rate limit: the token expired or lost a permission, never any other failure. */
   invalidCredential?: boolean;
 }
 
@@ -75,8 +75,8 @@ interface IssuePayload {
   title?: unknown;
   body?: unknown;
   state?: unknown;
-  assignees?: {login?: unknown;}[];
-  labels?: {name?: unknown;}[];
+  assignees?: unknown;
+  labels?: unknown;
   user?: {login?: unknown;};
   author_association?: unknown;
   pull_request?: {merged_at?: unknown;} | null;
@@ -92,7 +92,7 @@ interface CommentPayload {
 }
 
 interface SearchPayload {
-  items?: unknown[];
+  items?: unknown;
 }
 
 /** The client of the calls the dispatcher makes on GitHub, all of them on one repository. */
@@ -134,10 +134,11 @@ export class GithubApi {
    */
   async comments(issue: number): Promise<GithubResult<GithubComment[]>> {
     const found: GithubComment[] = [];
-    for(let page = 1; page <= MAX_COMMENT_PAGES; page++) {
-      const read = await this.#call(`/repos/${this.#repository}/issues/${issue}/comments?per_page=${PAGE}&page=${page}`, {}, payload => (Array.isArray(payload) ? payload : []).map(each => readComment(each)));
+    for(let page = 1; page <= MAX_COMMENT_PAGES + 1; page++) {
+      const read = await this.#call(`/repos/${this.#repository}/issues/${issue}/comments?per_page=${PAGE}&page=${page}`, {}, payload => listOf(payload).map(each => readComment(each)));
       if(!read.ok) return read;
       const listed = read.data ?? [];
+      if(page > MAX_COMMENT_PAGES && listed.length > 0) break;
       found.push(...listed);
       if(listed.length < PAGE) return {ok: true, status: read.status, data: found};
     }
@@ -202,7 +203,7 @@ export class GithubApi {
       const suffix = page === 1 ? '' : `&page=${page}`;
       const read = await this.#call(`/search/issues?q=${q}&per_page=${PAGE}${suffix}`, {}, (payload) => {
         const {items} = (payload ?? {}) as SearchPayload;
-        return (items ?? []).map(item => readIssue(item));
+        return listOf(items).map(item => readIssue(item));
       });
       if(!read.ok) return read;
       status = read.status;
@@ -248,7 +249,7 @@ export class GithubApi {
         ok: false,
         status: response.status,
         error: text.slice(0, ERROR_LENGTH) || `HTTP ${response.status}`,
-        invalidCredential: response.status === 401 || response.status === 403
+        invalidCredential: response.status === 401 || (response.status === 403 && !rateLimited(response, text))
       };
     }
     let payload: unknown;
@@ -257,7 +258,11 @@ export class GithubApi {
     } catch {
       return {ok: false, status: response.status, error: `not JSON: ${text.slice(0, ERROR_LENGTH)}`};
     }
-    return {ok: true, status: response.status, data: read(payload)};
+    try {
+      return {ok: true, status: response.status, data: read(payload)};
+    } catch(err) {
+      return {ok: false, status: response.status, error: `unexpected payload: ${String(err)}`};
+    }
   }
 
 }
@@ -270,7 +275,7 @@ export class GithubApi {
  */
 function readIssue(payload: unknown): GithubIssue {
   const {number, title, body, state, assignees, labels, user, author_association: association, pull_request: pull, updated_at: updatedAt, created_at: createdAt} = (payload ?? {}) as IssuePayload;
-  const logins = (assignees ?? []).map(each => each.login).filter((login): login is string => typeof login === 'string');
+  const logins = listOf(assignees).map(each => (each as {login?: unknown;} | null)?.login).filter((login): login is string => typeof login === 'string');
   return {
     number: typeof number === 'number' ? number : 0,
     title: stringOf(title),
@@ -278,7 +283,7 @@ function readIssue(payload: unknown): GithubIssue {
     open: state === 'open',
     assigned: logins.length > 0,
     assignees: logins,
-    labels: (labels ?? []).map(each => each.name).filter((name): name is string => typeof name === 'string'),
+    labels: listOf(labels).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string'),
     author: stringOf(user?.login),
     authorAssociation: stringOf(association),
     pull: pull !== undefined && pull !== null,
@@ -296,6 +301,20 @@ function readIssue(payload: unknown): GithubIssue {
 function readComment(payload: unknown): GithubComment {
   const {body, user, author_association: association, created_at: createdAt} = (payload ?? {}) as CommentPayload;
   return {body: stringOf(body), author: stringOf(user?.login), authorAssociation: stringOf(association), createdAt: stringOf(createdAt)};
+}
+
+/**
+ * Whether a 403 is a rate limit, primary or secondary, which says nothing about the token.
+ * @param response - The response
+ * @param text - Its body
+ * @returns Whether GitHub limited the rate
+ */
+function rateLimited(response: Response, text: string): boolean {
+  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit/i.test(text);
+}
+
+function listOf(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
 }
 
 function stringOf(value: unknown): string {

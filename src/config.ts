@@ -53,7 +53,8 @@ export interface DispatcherConfig {
 /** What a consumer passes: the required keys, and any default it changes. */
 export interface DispatcherConfigInput {
   repository: {owner: string; name: string;};
-  locale?: Locale;
+  /** `en` or `es`; any other value is refused by name. */
+  locale?: Locale | string;
   timeZone?: string;
   start?: 'person' | 'label';
   labels: {
@@ -68,7 +69,8 @@ export interface DispatcherConfigInput {
   marks?: {stop?: readonly string[];};
   trustedAssociations?: readonly string[];
   pullRequest?: {
-    issueBranch?: RegExp;
+    /** A pattern, or its source as `trellis.config` writes it. */
+    issueBranch?: RegExp | string;
     closeOn?: {opened?: boolean; label?: string;};
     closeDeclared?: boolean;
   };
@@ -135,11 +137,21 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   if(given.locale !== undefined && !LOCALES.includes(given.locale as string)) invalid.push('locale');
   if(given.timeZone !== undefined && !validTimeZone(given.timeZone)) invalid.push('timeZone');
   if(given.start !== undefined && given.start !== 'person' && given.start !== 'label') invalid.push('start');
+  for(const key of ['marks', 'pullRequest', 'timings'] as const) {
+    if(given[key] !== undefined && !isObject(given[key])) invalid.push(key);
+  }
+  if(given.sessionComment !== undefined && typeof given.sessionComment !== 'boolean') invalid.push('sessionComment');
   const marks = isObject(given.marks) ? given.marks : {};
   if(marks.stop !== undefined && (!stringList(marks.stop) || marks.stop.length === 0 || !marks.stop.every(nonEmpty))) invalid.push('marks.stop');
   if(given.trustedAssociations !== undefined && !stringList(given.trustedAssociations)) invalid.push('trustedAssociations');
   const pullRequest = isObject(given.pullRequest) ? given.pullRequest : {};
-  if(pullRequest.issueBranch !== undefined && !(pullRequest.issueBranch instanceof RegExp)) invalid.push('pullRequest.issueBranch');
+  const issueBranch = patternOf(pullRequest.issueBranch);
+  if(pullRequest.issueBranch !== undefined && issueBranch === null) invalid.push('pullRequest.issueBranch');
+  if(pullRequest.closeDeclared !== undefined && typeof pullRequest.closeDeclared !== 'boolean') invalid.push('pullRequest.closeDeclared');
+  if(pullRequest.closeOn !== undefined && !isObject(pullRequest.closeOn)) invalid.push('pullRequest.closeOn');
+  const closeOnGiven = isObject(pullRequest.closeOn) ? pullRequest.closeOn : {};
+  if(closeOnGiven.opened !== undefined && typeof closeOnGiven.opened !== 'boolean') invalid.push('pullRequest.closeOn.opened');
+  if(closeOnGiven.label !== undefined && !nonEmpty(closeOnGiven.label)) invalid.push('pullRequest.closeOn.label');
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
     if(!(key in DEFAULTS.timings) || typeof value !== 'number' || !(value > 0)) invalid.push(`timings.${key}`);
@@ -150,7 +162,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   return {
     config: {
       repository: {owner: valid.repository.owner, name: valid.repository.name},
-      locale: valid.locale ?? DEFAULTS.locale,
+      locale: (valid.locale ?? DEFAULTS.locale) as Locale,
       timeZone: valid.timeZone ?? DEFAULTS.timeZone,
       start: valid.start ?? DEFAULTS.start,
       labels: {
@@ -165,7 +177,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
       marks: {stop: valid.marks?.stop ?? DEFAULTS.marks.stop},
       trustedAssociations: valid.trustedAssociations ?? DEFAULTS.trustedAssociations,
       pullRequest: {
-        issueBranch: valid.pullRequest?.issueBranch ?? DEFAULTS.pullRequest.issueBranch,
+        issueBranch: issueBranch ?? DEFAULTS.pullRequest.issueBranch,
         closeOn: {
           opened: closeOn.opened ?? DEFAULTS.pullRequest.closeOn.opened,
           ...closeOn.label === undefined ? {} : {label: closeOn.label}
@@ -187,17 +199,17 @@ export interface TrellisValues {
 
 /**
  * The part of the input that `trellis.config` already says, so a project that runs trellis writes
- * each value once. `autonomy.runLabel` has no default in trellis: an empty one is passed on, and
- * `readConfig` refuses it.
+ * each value once. Each value is passed on as written, the defaults of trellis filling what is
+ * unset: `readConfig` judges them, so an empty run label (trellis has no default for it), a locale
+ * it does not know or a pattern that does not compile is refused by name, never replaced.
  * @param values - The three keys, as `trellis config get` prints them
  * @returns The run label, the issue branch and the locale of the input
  */
-export function trellisPreset(values: TrellisValues): {locale: Locale; labels: {run: string;}; pullRequest: {issueBranch: RegExp;};} {
-  const locale = values['project.locale'] || DEFAULTS.locale;
+export function trellisPreset(values: TrellisValues): {locale: string; labels: {run: string;}; pullRequest: {issueBranch: string;};} {
   return {
-    locale: (LOCALES.includes(locale) ? locale : DEFAULTS.locale) as Locale,
+    locale: values['project.locale'] || DEFAULTS.locale,
     labels: {run: values['autonomy.runLabel']},
-    pullRequest: {issueBranch: new RegExp(values['git.issueBranch'] || TRELLIS_ISSUE_BRANCH)}
+    pullRequest: {issueBranch: values['git.issueBranch'] || TRELLIS_ISSUE_BRANCH}
   };
 }
 
@@ -221,6 +233,21 @@ function nonEmpty(value: unknown): value is string {
 
 function stringList(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every(each => typeof each === 'string');
+}
+
+/**
+ * A pattern given as one, or as its source.
+ * @param value - What the input gave
+ * @returns The pattern, or null when it is neither one nor a source that compiles
+ */
+function patternOf(value: unknown): RegExp | null {
+  if(value instanceof RegExp) return value;
+  if(typeof value !== 'string' || value === '') return null;
+  try {
+    return new RegExp(value);
+  } catch {
+    return null;
+  }
 }
 
 function validTimeZone(value: unknown): boolean {

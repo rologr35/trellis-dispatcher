@@ -62,7 +62,7 @@ describe('the dependency line', () => {
   });
 
   it('keeps the issues of another repository apart, which this core cannot read', () => {
-    expect(parseDependencies('Depends on: rologr35/trellis#68, #11, other.org/a-repo#3', EN)).toEqual({issues: [11], external: ['rologr35/trellis#68', 'other.org/a-repo#3']});
+    expect(parseDependencies('Depends on: owner/other#68, #11, other.org/a-repo#3', EN)).toEqual({issues: [11], external: ['owner/other#68', 'other.org/a-repo#3']});
   });
 
   it('reads the word of the locale, and only it', () => {
@@ -111,6 +111,8 @@ describe('what to do with an issue whose dependencies were evaluated', () => {
   });
 
   it.each<[GithubIssue, string]>([
+    [issue({open: false}), 'closed'],
+    [issue({pull: true}), 'a pull request'],
     [issue({assigned: true}), 'assigned'],
     [issue({labels: ['S', 'autonomy-run']}), 'already carries autonomy-run'],
     [issue({labels: ['S', 'not-ready']}), 'carries not-ready'],
