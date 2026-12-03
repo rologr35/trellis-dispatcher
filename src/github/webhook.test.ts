@@ -199,6 +199,7 @@ describe('closesIssues', () => {
 
   it('reads a reference that spells out its own repository, or its issue URL, and no other repository', () => {
     expect(closesIssues('Closes owner/repo#8\nFixes https://github.com/owner/repo/issues/9\nCloses other/repo#10\nCloses https://github.com/other/repo/issues/11', REPOSITORY)).toEqual([8, 9]);
+    expect(closesIssues('Fixes https://github.com/owner/repo/pull/6', REPOSITORY)).toEqual([]);
     expect(closesIssues('Fixes http://github.com/owner/repo/issues/12\nCloses https://www.github.com/Owner/Repo/issues/13', REPOSITORY)).toEqual([12, 13]);
   });
 });

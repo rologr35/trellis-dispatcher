@@ -70,7 +70,7 @@ describe('the dependency line', () => {
   });
 
   it('lists an external issue written in two cases once', () => {
-    expect(parseDependencies('Depends on: Other/Repo#3, other/repo#3', EN)).toEqual({issues: [], external: ['other/repo#3']});
+    expect(parseDependencies('Depends on: Other/Repo#3, other/repo#3', EN)).toEqual({issues: [], external: ['Other/Repo#3']});
   });
 
   it('reads the word of the locale, and only it', () => {

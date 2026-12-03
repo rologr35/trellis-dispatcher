@@ -117,6 +117,8 @@ describe('readConfig', () => {
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[[:digit:]]+-[[:alnum:]-]+$'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[a-z[:digit:]-]+$'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: /^[0-9]+-[^[:space:]]+$/}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[[=a=]b-]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+[[.hyphen.]][a-z]+$'}}],
     ['labels.notReady', {labels: {run: 'autonomy-run', notReady: ['']}}],
     ['labels.classes', {labels: {run: 'autonomy-run', notReady: ['x'], classes: ['S', '']}}],
     ['trustedAssociations', {trustedAssociations: ['OWNER', '']}],

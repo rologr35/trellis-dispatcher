@@ -316,7 +316,7 @@ export function parsePullRequestState(payload: unknown): PullRequestState | null
  * @returns The issue numbers, in the order the body names them
  */
 export function closesIssues(body: string, repository: Repository): number[] {
-  const issues = [...body.matchAll(CLOSES_ISSUE)].map(match => readReference(match, 1, repository)).filter(each => each.own).map(each => each.number);
+  const issues = [...body.matchAll(CLOSES_ISSUE)].map(match => readReference(match, 1, repository)).filter(each => each.own && !each.pull).map(each => each.number);
   return [...new Set(issues)];
 }
 

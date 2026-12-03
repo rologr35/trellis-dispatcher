@@ -136,8 +136,8 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
 /** The timings that count something, and so are whole numbers. */
 const COUNTS: readonly string[] = ['cronMinutes', 'maxRetries'];
 
-/** A POSIX bracket class, which bash reads in `git.issueBranch` and JavaScript does not. */
-const POSIX_CLASS = /\[:[a-z]+:\]/;
+/** A POSIX bracket class, equivalence class or collating symbol, which bash reads in `git.issueBranch` and JavaScript does not. */
+const POSIX_CLASS = /\[([:=.])[a-z-]+\1\]/;
 
 /**
  * Checks a consumer's configuration and fills its defaults.

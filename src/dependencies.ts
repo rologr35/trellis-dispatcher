@@ -51,7 +51,7 @@ export function parseDependencies(text: string, config: Pick<DispatcherConfig, '
   for(const reference of issueReferences(last[1], config.repository)) {
     if(reference.own) {
       if(!found.issues.includes(reference.number)) found.issues.push(reference.number);
-    } else if(!found.external.includes(reference.key)) {
+    } else if(!found.external.some(each => each.toLowerCase() === reference.key.toLowerCase())) {
       found.external.push(reference.key);
     }
   }

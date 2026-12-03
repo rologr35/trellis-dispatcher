@@ -10,15 +10,18 @@ export interface IssueReference {
   /** Whether it is an issue of the configured repository. */
   own: boolean;
   number: number;
-  /** `owner/name#n`: the configured repository's spelled as configured, another's in lower case. */
+  /** `owner/name#n`: the configured repository's spelled as configured, another's as the text wrote it. */
   key: string;
+  /** Whether the text wrote it as a pull request URL, which no closing keyword closes. */
+  pull: boolean;
 }
 
 /**
  * The source of the pattern; groups: URL owner, URL name, owner, name, number. A pull request URL
- * counts, since its number is an issue's; a `#n` inside a URL (a fragment) does not.
+ * counts, since its number is an issue's (`pull` says so); a `#n` inside a URL (a fragment) or
+ * glued to a word does not, one after a separator (`#4/#5`) or in emphasis (`_#5_`) does.
  */
-export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/|(?<![\w./:#-])(?:([\w.-]+)\/([\w.-]+))?#)(\d+)\b`;
+export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/|(?<![A-Za-z0-9]|\S*:\/\/\S*)(?:([\w.-]+)\/([\w.-]+))?#)(\d+)(?![A-Za-z0-9])`;
 
 /**
  * Every reference of a text, in order.
@@ -42,5 +45,5 @@ export function readReference(match: RegExpMatchArray, first: number, repository
   const name = match[first + 1] ?? match[first + 3];
   const number = Number(match[first + 4]);
   const own = owner === undefined || `${owner}/${name}`.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase();
-  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`.toLowerCase()};
+  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`, pull: /\/pull\/\d+$/.test(match[0])};
 }
