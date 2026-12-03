@@ -18,10 +18,12 @@ export interface IssueReference {
 
 /**
  * The source of the pattern; groups: URL owner, URL name, owner, name, number. A pull request URL
- * counts, since its number is an issue's (`pull` says so); a `#n` inside a URL (a fragment) or
- * glued to a word does not, one after a separator (`#4/#5`) or in emphasis (`_#5_`) does.
+ * counts, since its number is an issue's (`pull` says so). A reference glued to a word, a dot or
+ * a path (`a.b#3`, `docs/#4`, a URL fragment) is not one; one after another reference and `/`, `:`
+ * or `-` (`#4/#5`), after any other separator (`…/issues/3,#4`) or in emphasis (`_#5_`) is. Each
+ * lookbehind reads a bounded run, so a line is read in linear time.
  */
-export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/|(?<![A-Za-z0-9]|\S*:\/\/\S*)(?:([\w.-]+)\/([\w.-]+))?#)(\d+)(?![A-Za-z0-9])`;
+export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(issues|pull)\/|(?<![A-Za-z0-9.#]|(?<!#\d+)[\/:-])(?:([\w.-]+)\/([\w.-]+))?#)(\d+)(?![A-Za-z0-9]|_[A-Za-z0-9])`;
 
 /**
  * Every reference of a text, in order.
@@ -41,9 +43,9 @@ export function issueReferences(text: string, repository: Repository): IssueRefe
  * @returns The reference
  */
 export function readReference(match: RegExpMatchArray, first: number, repository: Repository): IssueReference {
-  const owner = match[first] ?? match[first + 2];
-  const name = match[first + 1] ?? match[first + 3];
-  const number = Number(match[first + 4]);
+  const owner = match[first] ?? match[first + 3];
+  const name = match[first + 1] ?? match[first + 4];
+  const number = Number(match[first + 5]);
   const own = owner === undefined || `${owner}/${name}`.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase();
-  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`, pull: /\/pull\/\d+$/.test(match[0])};
+  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`, pull: match[first + 2]?.toLowerCase() === 'pull'};
 }

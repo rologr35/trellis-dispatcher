@@ -214,6 +214,8 @@ describe('the GitHub client of the dispatcher', () => {
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(true);
     fetchMock.mockResolvedValueOnce(new Response('Unable to create comment because issue is locked.', {status: 403, headers: {'x-github-sso': 'partial-results; organizations=1'}}));
     expect((await api.comment(1, 'x')).invalidCredential).toBe(false);
+    fetchMock.mockResolvedValueOnce(new Response('You have triggered an abuse detection mechanism. Please wait a few minutes before you try again.', {status: 403}));
+    expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
     fetchMock.mockResolvedValueOnce(new Response('Bad credentials', {status: 401}));
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(true);
   });

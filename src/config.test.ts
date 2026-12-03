@@ -119,6 +119,9 @@ describe('readConfig', () => {
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: /^[0-9]+-[^[:space:]]+$/}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[[=a=]b-]+$'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+[[.hyphen.]][a-z]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[[=A=]b-]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[[.0.]]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[[=é=]]$'}}],
     ['labels.notReady', {labels: {run: 'autonomy-run', notReady: ['']}}],
     ['labels.classes', {labels: {run: 'autonomy-run', notReady: ['x'], classes: ['S', '']}}],
     ['trustedAssociations', {trustedAssociations: ['OWNER', '']}],
@@ -140,6 +143,11 @@ describe('trellisPreset', () => {
   it('maps the three keys of trellis.config', () => {
     const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^[0-9]+-[a-z]+$', 'project.locale': 'es'});
     expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: '^[0-9]+-[a-z]+$'}});
+  });
+
+  it('accepts a plain class that starts and ends with a dot or a colon', () => {
+    expect(valid({...REQUIRED, pullRequest: {issueBranch: '^[0-9]+-[.a-z.]+$'}}).pullRequest.issueBranch).toEqual(/^[0-9]+-[.a-z.]+$/);
+    expect(valid({...REQUIRED, pullRequest: {issueBranch: '^[0-9]+-[:a-z:]+$'}}).pullRequest.issueBranch).toEqual(/^[0-9]+-[:a-z:]+$/);
   });
 
   it('compiles an issue branch given as text, as trellisPreset passes it', () => {

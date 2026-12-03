@@ -320,7 +320,7 @@ function readComment(payload: unknown): GithubComment {
  * @returns Whether GitHub refused for a reason other than the token
  */
 function refusedForAnotherReason(response: Response, text: string): boolean {
-  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit|archived|is locked/i.test(text);
+  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit|abuse detection|secondary|archived|is locked/i.test(text);
 }
 
 function listOf(value: unknown): unknown[] {

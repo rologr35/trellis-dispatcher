@@ -30,7 +30,22 @@ describe('issueReferences', () => {
     expect(issueReferences('#4/#5, #6-#7, #8:#9, _#10_', REPOSITORY).map(each => each.number)).toEqual([4, 5, 6, 7, 8, 9, 10]);
   });
 
+  it('reads a reference written straight after a URL', () => {
+    expect(issueReferences('https://github.com/owner/repo/issues/3,#4', REPOSITORY).map(each => each.number)).toEqual([3, 4]);
+  });
+
+  it('reads no reference glued to a path, a version or a word', () => {
+    expect(issueReferences('example.com/docs/#4 v1.2/#3 1.#3 see a/b/c#3 #3_foo', REPOSITORY)).toEqual([]);
+  });
+
+  it('reads a long line in linear time', () => {
+    const started = performance.now();
+    issueReferences(`${'-'.repeat(60000)} #1`, REPOSITORY);
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
   it('says whether a reference is a pull request URL', () => {
+    expect(issueReferences('https://github.com/owner/repo/PULL/6', REPOSITORY).map(each => each.pull)).toEqual([true]);
     expect(issueReferences('https://github.com/owner/repo/pull/6 #7', REPOSITORY).map(each => each.pull)).toEqual([true, false]);
   });
 });
