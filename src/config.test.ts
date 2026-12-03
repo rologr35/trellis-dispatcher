@@ -61,7 +61,7 @@ describe('readConfig', () => {
       trustedAssociations: ['OWNER'],
       pullRequest: {issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
       sessionComment: true,
-      timings: {maxRetries: 3}
+      timings: {maxRetries: 3, retryWindowHours: 0.5}
     });
     expect(config.locale).toBe('es');
     expect(config.timeZone).toBe('America/New_York');
@@ -71,7 +71,7 @@ describe('readConfig', () => {
     expect(config.trustedAssociations).toEqual(['OWNER']);
     expect(config.pullRequest).toEqual({issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
     expect(config.sessionComment).toBe(true);
-    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 12});
+    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 0.5});
   });
 
   it.each<[string, unknown]>([
@@ -109,8 +109,21 @@ describe('readConfig', () => {
     ['pullRequest.closeOn.opened', {pullRequest: {closeOn: {opened: 1}}}],
     ['pullRequest.closeOn.label', {pullRequest: {closeOn: {label: 5}}}],
     ['pullRequest.closeOn', {pullRequest: {closeOn: true}}],
-    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '[bad'}}]
-  ])('refuses an optional key of the wrong shape, naming it: %s', (key, over) => {
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '[bad'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[[:digit:]]+-[[:alnum:]-]+$'}}],
+    ['labels.notReady', {labels: {run: 'autonomy-run', notReady: ['']}}],
+    ['labels.classes', {labels: {run: 'autonomy-run', notReady: ['x'], classes: ['S', '']}}],
+    ['trustedAssociations', {trustedAssociations: ['OWNER', '']}],
+    ['timings.maxRetries', {timings: {maxRetries: 2.5}}],
+    ['timings.unclosedAfterHours', {timings: {unclosedAfterHours: Infinity}}],
+    ['sessionComments', {sessionComments: true}],
+    ['labels.humanOnly', {labels: {run: 'autonomy-run', notReady: ['x'], humanOnly: []}}],
+    ['pullRequest.closedeclared', {pullRequest: {closedeclared: true}}],
+    ['pullRequest.closeOn.open', {pullRequest: {closeOn: {open: true}}}],
+    ['marks.stops', {marks: {stops: ['x']}}],
+    ['repository.url', {repository: {owner: 'owner', name: 'repo', url: 'x'}}],
+    ['routines.intake', {routines: {executor: {S: 'run-s'}, intake: {}}}]
+  ])('refuses an optional key of the wrong shape, or a key it does not know, naming it: %s', (key, over) => {
     expect(readConfig({...REQUIRED, ...over})).toEqual({invalid: [key]});
   });
 });

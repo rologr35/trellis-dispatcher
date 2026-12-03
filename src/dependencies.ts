@@ -1,5 +1,6 @@
 import {type DispatcherConfig, isTrusted} from './config';
 import type {GithubIssue} from './github/api';
+import {issueReferences} from './reference';
 import {vocabulary} from './vocabulary';
 
 /**
@@ -26,9 +27,6 @@ export interface Dependencies {
 /** What the dispatcher does with an issue whose dependencies it just evaluated. */
 export type DependencyVerdict = {act: 'label';} | {act: 'human'; reason: string;} | {act: 'none'; reason: string;};
 
-/** Every issue a dependency line names, with or without its repository. */
-const REFERENCE = /(?:\b([\w.-]+)\/([\w.-]+))?#(\d+)\b/g;
-
 /**
  * The line of a word, however the text wrote its label: bulleted, in bold, any case.
  * @param word - The word of the locale, `Depends on` or `Depende de`
@@ -49,14 +47,12 @@ function dependsLine(word: string): RegExp {
 export function parseDependencies(text: string, config: Pick<DispatcherConfig, 'locale' | 'repository'>): Dependencies | null {
   const last = [...text.matchAll(dependsLine(vocabulary(config.locale).dependsOn))].at(-1);
   if(!last) return null;
-  const own = `${config.repository.owner}/${config.repository.name}`.toLowerCase();
   const found: Dependencies = {issues: [], external: []};
-  for(const [, owner, name, number] of last[1].matchAll(REFERENCE)) {
-    const repository = owner === undefined ? own : `${owner}/${name}`;
-    if(repository.toLowerCase() === own) {
-      if(!found.issues.includes(Number(number))) found.issues.push(Number(number));
-    } else if(!found.external.includes(`${repository}#${number}`)) {
-      found.external.push(`${repository}#${number}`);
+  for(const reference of issueReferences(last[1], config.repository)) {
+    if(reference.own) {
+      if(!found.issues.includes(reference.number)) found.issues.push(reference.number);
+    } else if(!found.external.includes(reference.key)) {
+      found.external.push(reference.key);
     }
   }
   return found;

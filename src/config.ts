@@ -6,6 +6,12 @@ import type {Locale} from './vocabulary';
  * `trellisPreset` turns the keys of `trellis.config` that exist there into its input.
  */
 
+/** A repository on GitHub. */
+export interface Repository {
+  owner: string;
+  name: string;
+}
+
 /** The routine and the token a fire posts to, or null when none is configured. */
 export type Target = {url: string; token: string;} | null;
 
@@ -13,7 +19,7 @@ export type Target = {url: string; token: string;} | null;
 export type Targets = (routine: string, actor: string | undefined, env: Record<string, unknown>) => Target;
 
 export interface DispatcherConfig {
-  repository: {owner: string; name: string;};
+  repository: Repository;
   locale: Locale;
   /** IANA, read through `Intl`. */
   timeZone: string;
@@ -52,9 +58,8 @@ export interface DispatcherConfig {
 
 /** What a consumer passes: the required keys, and any default it changes. */
 export interface DispatcherConfigInput {
-  repository: {owner: string; name: string;};
-  /** `en` or `es`; any other value is refused by name. */
-  locale?: Locale | string;
+  repository: Repository;
+  locale?: Locale;
   timeZone?: string;
   start?: 'person' | 'label';
   labels: {
@@ -112,6 +117,24 @@ export const DEFAULTS = {
 
 const LOCALES: readonly string[] = ['en', 'es'];
 
+/** The keys an input may carry, per level: any other one is a typo, refused by name. */
+const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
+  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'timings'],
+  repository: ['owner', 'name'],
+  labels: ['run', 'notReady', 'human', 'classes', 'humanOnlyClasses'],
+  routines: ['executor'],
+  marks: ['stop'],
+  pullRequest: ['issueBranch', 'closeOn', 'closeDeclared'],
+  'pullRequest.closeOn': ['opened', 'label'],
+  timings: Object.keys(DEFAULTS.timings)
+};
+
+/** The timings that count something, and so are whole numbers. */
+const COUNTS: readonly string[] = ['cronMinutes', 'maxRetries'];
+
+/** A POSIX bracket class, which bash reads in `git.issueBranch` and JavaScript does not. */
+const POSIX_CLASS = /\[\[:[a-z]+:\]/;
+
 /**
  * Checks a consumer's configuration and fills its defaults.
  * @param input - What the consumer passed
@@ -119,15 +142,15 @@ const LOCALES: readonly string[] = ['en', 'es'];
  */
 export function readConfig(input: unknown): {config: DispatcherConfig;} | {invalid: string[];} {
   const given = (isObject(input) ? input : {}) as Partial<Record<keyof DispatcherConfigInput, unknown>>;
-  const invalid: string[] = [];
+  const invalid: string[] = unknownKeys(given);
   const repository = isObject(given.repository) ? given.repository : {};
   if(!nonEmpty(repository.owner)) invalid.push('repository.owner');
   if(!nonEmpty(repository.name)) invalid.push('repository.name');
   const labels = isObject(given.labels) ? given.labels : {};
   if(!nonEmpty(labels.run)) invalid.push('labels.run');
-  if(!stringList(labels.notReady) || labels.notReady.length === 0) invalid.push('labels.notReady');
+  if(!labelList(labels.notReady) || labels.notReady.length === 0) invalid.push('labels.notReady');
   for(const key of ['classes', 'humanOnlyClasses'] as const) {
-    if(labels[key] !== undefined && !stringList(labels[key])) invalid.push(`labels.${key}`);
+    if(labels[key] !== undefined && !labelList(labels[key])) invalid.push(`labels.${key}`);
   }
   if(labels.human !== undefined && !nonEmpty(labels.human)) invalid.push('labels.human');
   const routines = isObject(given.routines) ? given.routines : {};
@@ -142,8 +165,8 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   }
   if(given.sessionComment !== undefined && typeof given.sessionComment !== 'boolean') invalid.push('sessionComment');
   const marks = isObject(given.marks) ? given.marks : {};
-  if(marks.stop !== undefined && (!stringList(marks.stop) || marks.stop.length === 0 || !marks.stop.every(nonEmpty))) invalid.push('marks.stop');
-  if(given.trustedAssociations !== undefined && !stringList(given.trustedAssociations)) invalid.push('trustedAssociations');
+  if(marks.stop !== undefined && (!labelList(marks.stop) || marks.stop.length === 0)) invalid.push('marks.stop');
+  if(given.trustedAssociations !== undefined && !labelList(given.trustedAssociations)) invalid.push('trustedAssociations');
   const pullRequest = isObject(given.pullRequest) ? given.pullRequest : {};
   const issueBranch = patternOf(pullRequest.issueBranch);
   if(pullRequest.issueBranch !== undefined && issueBranch === null) invalid.push('pullRequest.issueBranch');
@@ -154,7 +177,8 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   if(closeOnGiven.label !== undefined && !nonEmpty(closeOnGiven.label)) invalid.push('pullRequest.closeOn.label');
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
-    if(!(key in DEFAULTS.timings) || typeof value !== 'number' || !(value > 0)) invalid.push(`timings.${key}`);
+    if(!(key in DEFAULTS.timings)) continue;
+    if(typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (COUNTS.includes(key) && !Number.isInteger(value))) invalid.push(`timings.${key}`);
   }
   if(invalid.length > 0) return {invalid};
   const valid = given as unknown as DispatcherConfigInput;
@@ -162,7 +186,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   return {
     config: {
       repository: {owner: valid.repository.owner, name: valid.repository.name},
-      locale: (valid.locale ?? DEFAULTS.locale) as Locale,
+      locale: valid.locale ?? DEFAULTS.locale,
       timeZone: valid.timeZone ?? DEFAULTS.timeZone,
       start: valid.start ?? DEFAULTS.start,
       labels: {
@@ -231,18 +255,39 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-function stringList(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every(each => typeof each === 'string');
+function labelList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every(nonEmpty);
 }
 
 /**
- * A pattern given as one, or as its source.
+ * The keys of an input no level knows, by their path.
+ * @param given - The input
+ * @returns The paths
+ */
+function unknownKeys(given: Record<string, unknown>): string[] {
+  const found: string[] = [];
+  const walk = (value: unknown, path: string): void => {
+    const known = KNOWN_KEYS[path];
+    if(known === undefined || !isObject(value)) return;
+    for(const [key, inner] of Object.entries(value)) {
+      const at = path === '' ? key : `${path}.${key}`;
+      if(known.includes(key)) walk(inner, at);
+      else found.push(at);
+    }
+  };
+  walk(given, '');
+  return found;
+}
+
+/**
+ * A pattern given as one, or as its source. A source with a POSIX bracket class (`[[:digit:]]`),
+ * which bash reads in `trellis.config` and JavaScript compiles into another meaning, is refused.
  * @param value - What the input gave
  * @returns The pattern, or null when it is neither one nor a source that compiles
  */
 function patternOf(value: unknown): RegExp | null {
   if(value instanceof RegExp) return value;
-  if(typeof value !== 'string' || value === '') return null;
+  if(typeof value !== 'string' || value === '' || POSIX_CLASS.test(value)) return null;
   try {
     return new RegExp(value);
   } catch {

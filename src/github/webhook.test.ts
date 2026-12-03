@@ -184,8 +184,8 @@ describe('the issue of a branch', () => {
     ['12_fix', ISSUE_BRANCH, null],
     ['main', ISSUE_BRANCH, null],
     ['7-x', /^\d+-/g, 7],
-    ['issue-12', /^issue-\d+$/, 12],
-    ['issue-12-v2', /^issue-\d+/, 12]
+    ['issue-12', /^issue-\d+$/, null],
+    ['dev42/12-fix', /^[a-z0-9]+\/[0-9]+-/, null]
   ])('reads %s under %s as %s', (branch, shape, expected) => {
     expect(branchIssue(branch, shape)).toBe(expected);
     expect(branchIssue(branch, shape)).toBe(expected);
@@ -199,5 +199,6 @@ describe('closesIssues', () => {
 
   it('reads a reference that spells out its own repository, or its issue URL, and no other repository', () => {
     expect(closesIssues('Closes owner/repo#8\nFixes https://github.com/owner/repo/issues/9\nCloses other/repo#10\nCloses https://github.com/other/repo/issues/11', REPOSITORY)).toEqual([8, 9]);
+    expect(closesIssues('Fixes http://github.com/owner/repo/issues/12\nCloses https://www.github.com/Owner/Repo/issues/13', REPOSITORY)).toEqual([12, 13]);
   });
 });

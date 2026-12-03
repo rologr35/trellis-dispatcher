@@ -1,3 +1,5 @@
+import type {Repository} from '../config';
+import {ISSUE_REFERENCE, readReference} from '../reference';
 import {hmacHex, timingSafeEqual} from '../signature';
 
 /**
@@ -6,12 +8,6 @@ import {hmacHex, timingSafeEqual} from '../signature';
  * every text whose trust matters carries the `author_association` of its author, and every
  * delivery the login of whoever caused it.
  */
-
-/** A repository, as the configuration names it. */
-export interface Repository {
-  owner: string;
-  name: string;
-}
 
 /** Who wrote a text, and how GitHub relates them to the repository. */
 export interface Author {
@@ -151,10 +147,10 @@ const STATE_ACTIONS = ['opened', 'reopened', 'edited', 'closed'] as const;
  * What a pull request body declares it closes, in the forms GitHub itself reads: `#n`,
  * `owner/name#n` and the issue's URL. Any other tracker's reference is moved by its own integration.
  */
-const CLOSES_ISSUE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/|(?:([\w.-]+)\/([\w.-]+))?#)(\d+)\b/gi;
+const CLOSES_ISSUE = new RegExp(String.raw`\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+` + ISSUE_REFERENCE, 'gi');
 
-/** The first number of a branch, which is the issue it delivers. */
-const FIRST_NUMBER = /\d+/;
+/** The leading number of a branch, which is the issue it delivers, as trellis's `tc_branch_issue` reads it. */
+const LEADING_NUMBER = /^(\d+)-/;
 
 /**
  * Checks the `X-Hub-Signature-256` header GitHub signs every delivery with. An empty secret checks
@@ -320,27 +316,21 @@ export function parsePullRequestState(payload: unknown): PullRequestState | null
  * @returns The issue numbers, in the order the body names them
  */
 export function closesIssues(body: string, repository: Repository): number[] {
-  const own = `${repository.owner}/${repository.name}`.toLowerCase();
-  const issues = [...body.matchAll(CLOSES_ISSUE)]
-    .filter(([, urlOwner, urlName, owner, name]) => {
-      const named = urlOwner ?? owner;
-      return named === undefined || `${named}/${urlName ?? name}`.toLowerCase() === own;
-    })
-    .map(match => Number(match[5]));
+  const issues = [...body.matchAll(CLOSES_ISSUE)].map(match => readReference(match, 1, repository)).filter(each => each.own).map(each => each.number);
   return [...new Set(issues)];
 }
 
 /**
- * The issue a branch delivers: its first number, when the branch has the shape of the
- * configuration (trellis's default, `<n>-<slug>`, starts with it).
+ * The issue a branch delivers: its leading number before a dash, when the branch has the shape of
+ * the configuration, the reading of trellis's own hooks, so both name the same issue.
  * @param branch - The head branch
  * @param issueBranch - The shape of a branch an issue is worked on (trellis: `git.issueBranch`)
  * @returns The issue number, or null for a branch of another shape
  */
 export function branchIssue(branch: string, issueBranch: RegExp): number | null {
   if(!new RegExp(issueBranch.source, issueBranch.flags.replaceAll(/[gy]/g, '')).test(branch)) return null;
-  const match = FIRST_NUMBER.exec(branch);
-  return match ? Number(match[0]) : null;
+  const match = LEADING_NUMBER.exec(branch);
+  return match ? Number(match[1]) : null;
 }
 
 /**
@@ -348,7 +338,12 @@ export function branchIssue(branch: string, issueBranch: RegExp): number | null 
  * @param labels - The labels as the delivery carried them
  * @returns The names
  */
-function labelNames(labels: unknown): string[] {
+/**
+ * The names of a payload's labels.
+ * @param labels - The labels as GitHub sent them
+ * @returns Their names
+ */
+export function labelNames(labels: unknown): string[] {
   return (Array.isArray(labels) ? labels : []).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string');
 }
 

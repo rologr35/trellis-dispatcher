@@ -65,6 +65,10 @@ describe('the dependency line', () => {
     expect(parseDependencies('Depends on: owner/other#68, #11, other.org/a-repo#3', EN)).toEqual({issues: [11], external: ['owner/other#68', 'other.org/a-repo#3']});
   });
 
+  it('reads an issue URL as GitHub writes it, here or elsewhere', () => {
+    expect(parseDependencies('Depends on: https://github.com/owner/repo/issues/9, https://github.com/owner/other/issues/3', EN)).toEqual({issues: [9], external: ['owner/other#3']});
+  });
+
   it('reads the word of the locale, and only it', () => {
     expect(parseDependencies('Depende de: #11', ES)).toEqual({issues: [11], external: []});
     expect(parseDependencies('Depende de: #11', EN)).toBeNull();

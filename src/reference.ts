@@ -1,0 +1,43 @@
+import type {Repository} from './config';
+
+/**
+ * An issue as GitHub links it in a text: `#n`, `owner/name#n` or the issue's URL. One reading, so
+ * the dependency line and the closing keywords of a pull request agree on what a reference names.
+ */
+
+/** A reference read from a text. */
+export interface IssueReference {
+  /** Whether it is an issue of the configured repository. */
+  own: boolean;
+  number: number;
+  /** `owner/name#n`, the configured repository's spelled as configured. */
+  key: string;
+}
+
+/** The source of the pattern; groups: URL owner, URL name, owner, name, number. */
+export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/|(?:\b([\w.-]+)\/([\w.-]+))?#)(\d+)\b`;
+
+/**
+ * Every reference of a text, in order.
+ * @param text - The text
+ * @param repository - The configured repository
+ * @returns The references
+ */
+export function issueReferences(text: string, repository: Repository): IssueReference[] {
+  return [...text.matchAll(new RegExp(ISSUE_REFERENCE, 'gi'))].map(match => readReference(match, 1, repository));
+}
+
+/**
+ * The reference a match of a pattern built on `ISSUE_REFERENCE` found.
+ * @param match - The match
+ * @param first - The index of the pattern's first group in the match
+ * @param repository - The configured repository
+ * @returns The reference
+ */
+export function readReference(match: RegExpMatchArray, first: number, repository: Repository): IssueReference {
+  const owner = match[first] ?? match[first + 2];
+  const name = match[first + 1] ?? match[first + 3];
+  const number = Number(match[first + 4]);
+  const own = owner === undefined || `${owner}/${name}`.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase();
+  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`};
+}

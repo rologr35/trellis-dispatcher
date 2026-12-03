@@ -1,3 +1,7 @@
+import type {Repository} from '../config';
+import {labelNames} from './webhook';
+
+
 /**
  * The few GitHub calls the dispatcher makes, on one repository, behind one fine-grained token
  * (issues read and write, pull requests and metadata read). Every call answers a typed result and
@@ -24,7 +28,11 @@ export interface GithubResult<T> {
   status: number;
   data?: T;
   error?: string;
-  /** A 401, or a 403 that is not a rate limit: the token expired or lost a permission, never any other failure. */
+  /**
+   * A 401, or a 403 that is neither a rate limit nor an archived repository: the token expired or
+   * lost a permission. A token that lost the repository itself gets a 404, which GitHub answers
+   * alike for an issue that does not exist, so it is not flagged here.
+   */
   invalidCredential?: boolean;
 }
 
@@ -65,7 +73,7 @@ export interface GithubComment {
 
 /** Who the client is and what it works on. */
 export interface GithubApiOptions {
-  repository: {owner: string; name: string;};
+  repository: Repository;
   /** GitHub refuses a request with no user agent. */
   userAgent: string;
 }
@@ -249,7 +257,7 @@ export class GithubApi {
         ok: false,
         status: response.status,
         error: text.slice(0, ERROR_LENGTH) || `HTTP ${response.status}`,
-        invalidCredential: response.status === 401 || (response.status === 403 && !rateLimited(response, text))
+        invalidCredential: response.status === 401 || (response.status === 403 && !refusedForAnotherReason(response, text))
       };
     }
     let payload: unknown;
@@ -283,7 +291,7 @@ function readIssue(payload: unknown): GithubIssue {
     open: state === 'open',
     assigned: logins.length > 0,
     assignees: logins,
-    labels: listOf(labels).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string'),
+    labels: labelNames(labels),
     author: stringOf(user?.login),
     authorAssociation: stringOf(association),
     pull: pull !== undefined && pull !== null,
@@ -304,13 +312,14 @@ function readComment(payload: unknown): GithubComment {
 }
 
 /**
- * Whether a 403 is a rate limit, primary or secondary, which says nothing about the token.
+ * Whether a 403 says nothing about the token: a rate limit, primary or secondary, or a repository
+ * archived, so read only.
  * @param response - The response
  * @param text - Its body
- * @returns Whether GitHub limited the rate
+ * @returns Whether GitHub refused for a reason other than the token
  */
-function rateLimited(response: Response, text: string): boolean {
-  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit/i.test(text);
+function refusedForAnotherReason(response: Response, text: string): boolean {
+  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit|archived/i.test(text);
 }
 
 function listOf(value: unknown): unknown[] {
