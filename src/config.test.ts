@@ -1,0 +1,142 @@
+import {describe, expect, it} from 'vitest';
+import {type DispatcherConfig, type DispatcherConfigInput, isTrusted, readConfig, trellisPreset} from './config';
+
+const targets = () => null;
+
+/** The required keys alone, the run label as a test of trellis would set it. */
+const REQUIRED: DispatcherConfigInput = {
+  repository: {owner: 'owner', name: 'repo'},
+  labels: {run: 'autonomy-run', notReady: ['not-ready']},
+  routines: {executor: {S: 'run-s', M: 'run-m'}},
+  targets
+};
+
+/**
+ * Reads an input that has to be valid.
+ * @param input - The input
+ * @returns The configuration
+ */
+function valid(input: unknown): DispatcherConfig {
+  const read = readConfig(input);
+  if(!('config' in read)) throw new Error(`invalid: ${read.invalid.join(', ')}`);
+  return read.config;
+}
+
+describe('readConfig', () => {
+  it('keeps the required keys as given', () => {
+    const config = valid(REQUIRED);
+    expect(config.repository).toEqual({owner: 'owner', name: 'repo'});
+    expect(config.labels.run).toBe('autonomy-run');
+    expect(config.labels.notReady).toEqual(['not-ready']);
+    expect(config.routines.executor).toEqual({S: 'run-s', M: 'run-m'});
+    expect(config.targets).toBe(targets);
+  });
+
+  it.each<[string, (config: DispatcherConfig) => unknown, unknown]>([
+    ['locale', config => config.locale, 'en'],
+    ['timeZone', config => config.timeZone, 'UTC'],
+    ['start', config => config.start, 'person'],
+    ['labels.human', config => config.labels.human, 'human'],
+    ['labels.classes', config => config.labels.classes, ['S', 'M', 'L']],
+    ['labels.humanOnlyClasses', config => config.labels.humanOnlyClasses, ['L']],
+    ['marks.stop', config => config.marks.stop, ['<!-- trellis:stopped -->']],
+    ['trustedAssociations', config => config.trustedAssociations, ['OWNER', 'MEMBER', 'COLLABORATOR']],
+    ['pullRequest.issueBranch', config => config.pullRequest.issueBranch.source, '^[0-9]+-[a-z0-9-]+$'],
+    ['pullRequest.closeOn', config => config.pullRequest.closeOn, {opened: false}],
+    ['pullRequest.closeDeclared', config => config.pullRequest.closeDeclared, false],
+    ['sessionComment', config => config.sessionComment, false],
+    ['timings', config => config.timings, {unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 8, retryWindowHours: 12}]
+  ])('defaults %s', (_key, read, expected) => {
+    expect(read(valid(REQUIRED))).toEqual(expected);
+  });
+
+  it('lets the input override each default, a timing alone keeping the others', () => {
+    const config = valid({
+      ...REQUIRED,
+      locale: 'es',
+      timeZone: 'America/New_York',
+      start: 'label',
+      labels: {...REQUIRED.labels, human: 'person', classes: ['XS', 'S'], humanOnlyClasses: []},
+      marks: {stop: ['stop-run']},
+      trustedAssociations: ['OWNER'],
+      pullRequest: {issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
+      sessionComment: true,
+      timings: {maxRetries: 3}
+    });
+    expect(config.locale).toBe('es');
+    expect(config.timeZone).toBe('America/New_York');
+    expect(config.start).toBe('label');
+    expect(config.labels).toEqual({run: 'autonomy-run', human: 'person', classes: ['XS', 'S'], humanOnlyClasses: [], notReady: ['not-ready']});
+    expect(config.marks.stop).toEqual(['stop-run']);
+    expect(config.trustedAssociations).toEqual(['OWNER']);
+    expect(config.pullRequest).toEqual({issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
+    expect(config.sessionComment).toBe(true);
+    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 12});
+  });
+
+  it.each<[string, unknown]>([
+    ['labels.run', {...REQUIRED, labels: {notReady: ['not-ready']}}],
+    ['labels.run', {...REQUIRED, labels: {run: '', notReady: ['not-ready']}}],
+    ['labels.notReady', {...REQUIRED, labels: {run: 'autonomy-run'}}],
+    ['labels.notReady', {...REQUIRED, labels: {run: 'autonomy-run', notReady: []}}],
+    ['routines.executor', {...REQUIRED, routines: undefined}],
+    ['routines.executor', {...REQUIRED, routines: {executor: {}}}],
+    ['targets', {...REQUIRED, targets: undefined}],
+    ['repository.owner', {...REQUIRED, repository: {name: 'repo'}}],
+    ['repository.name', {...REQUIRED, repository: {owner: 'owner'}}]
+  ])('refuses a missing required key, naming it: %s', (key, input) => {
+    expect(readConfig(input)).toEqual({invalid: [key]});
+  });
+
+  it('names every missing key of an empty input', () => {
+    expect(readConfig(undefined)).toEqual({invalid: ['repository.owner', 'repository.name', 'labels.run', 'labels.notReady', 'routines.executor', 'targets']});
+  });
+
+  it.each<[string, Partial<Record<string, unknown>>]>([
+    ['locale', {locale: 'fr'}],
+    ['timeZone', {timeZone: 'Nowhere/Never'}],
+    ['start', {start: 'always'}],
+    ['marks.stop', {marks: {stop: []}}],
+    ['trustedAssociations', {trustedAssociations: 'OWNER'}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-'}}],
+    ['timings.maxRetries', {timings: {maxRetries: 0}}],
+    ['timings.retries', {timings: {retries: 3}}]
+  ])('refuses an optional key of the wrong shape, naming it: %s', (key, over) => {
+    expect(readConfig({...REQUIRED, ...over})).toEqual({invalid: [key]});
+  });
+});
+
+describe('trellisPreset', () => {
+  it('maps the three keys of trellis.config', () => {
+    const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^issue-[0-9]+$', 'project.locale': 'es'});
+    expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: /^issue-[0-9]+$/}});
+  });
+
+  it('falls back to the defaults of trellis for the branch and the locale', () => {
+    expect(trellisPreset({'autonomy.runLabel': 'autonomy-run'})).toEqual({locale: 'en', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: /^[0-9]+-[a-z0-9-]+$/}});
+  });
+
+  it('merges into an input readConfig accepts, the consumer adding what trellis does not say', () => {
+    const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'project.locale': 'es'});
+    const config = valid({...REQUIRED, ...preset, labels: {...preset.labels, notReady: ['not-ready']}});
+    expect(config.locale).toBe('es');
+    expect(config.labels.run).toBe('autonomy-run');
+  });
+
+  it('passes on the empty run label of a trellis.config without one, which readConfig refuses', () => {
+    const preset = trellisPreset({'autonomy.runLabel': ''});
+    expect(readConfig({...REQUIRED, ...preset, labels: {...preset.labels, notReady: ['not-ready']}})).toEqual({invalid: ['labels.run']});
+  });
+});
+
+describe('isTrusted', () => {
+  const config = valid(REQUIRED);
+
+  it.each(['OWNER', 'MEMBER', 'COLLABORATOR'])('trusts %s', (association) => {
+    expect(isTrusted(config, association)).toBe(true);
+  });
+
+  it.each(['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'NONE', undefined])('does not trust %s', (association) => {
+    expect(isTrusted(config, association)).toBe(false);
+  });
+});
