@@ -7,7 +7,13 @@
   "exports": {
     "./fire": "./src/fire.ts",
     "./signature": "./src/signature.ts",
-    "./time": "./src/time.ts"
+    "./time": "./src/time.ts",
+    "./config": "./src/config.ts",
+    "./vocabulary": "./src/vocabulary.ts",
+    "./github/webhook": "./src/github/webhook.ts",
+    "./github/api": "./src/github/api.ts",
+    "./dependencies": "./src/dependencies.ts",
+    "./reference": "./src/reference.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
