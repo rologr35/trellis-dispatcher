@@ -10,12 +10,15 @@ export interface IssueReference {
   /** Whether it is an issue of the configured repository. */
   own: boolean;
   number: number;
-  /** `owner/name#n`, the configured repository's spelled as configured. */
+  /** `owner/name#n`: the configured repository's spelled as configured, another's in lower case. */
   key: string;
 }
 
-/** The source of the pattern; groups: URL owner, URL name, owner, name, number. */
-export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/|(?:\b([\w.-]+)\/([\w.-]+))?#)(\d+)\b`;
+/**
+ * The source of the pattern; groups: URL owner, URL name, owner, name, number. A pull request URL
+ * counts, since its number is an issue's; a `#n` inside a URL (a fragment) does not.
+ */
+export const ISSUE_REFERENCE = String.raw`(?:https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/|(?<![\w./:#-])(?:([\w.-]+)\/([\w.-]+))?#)(\d+)\b`;
 
 /**
  * Every reference of a text, in order.
@@ -39,5 +42,5 @@ export function readReference(match: RegExpMatchArray, first: number, repository
   const name = match[first + 1] ?? match[first + 3];
   const number = Number(match[first + 4]);
   const own = owner === undefined || `${owner}/${name}`.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase();
-  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`};
+  return {own, number, key: own ? `${repository.owner}/${repository.name}#${number}` : `${owner}/${name}#${number}`.toLowerCase()};
 }

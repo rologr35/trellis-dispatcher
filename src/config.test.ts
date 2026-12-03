@@ -59,7 +59,7 @@ describe('readConfig', () => {
       labels: {...REQUIRED.labels, human: 'person', classes: ['XS', 'S'], humanOnlyClasses: []},
       marks: {stop: ['stop-run']},
       trustedAssociations: ['OWNER'],
-      pullRequest: {issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
+      pullRequest: {issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
       sessionComment: true,
       timings: {maxRetries: 3, retryWindowHours: 0.5}
     });
@@ -69,7 +69,7 @@ describe('readConfig', () => {
     expect(config.labels).toEqual({run: 'autonomy-run', human: 'person', classes: ['XS', 'S'], humanOnlyClasses: [], notReady: ['not-ready']});
     expect(config.marks.stop).toEqual(['stop-run']);
     expect(config.trustedAssociations).toEqual(['OWNER']);
-    expect(config.pullRequest).toEqual({issueBranch: /^issue-\d+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
+    expect(config.pullRequest).toEqual({issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
     expect(config.sessionComment).toBe(true);
     expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 0.5});
   });
@@ -86,6 +86,10 @@ describe('readConfig', () => {
     ['repository.name', {...REQUIRED, repository: {owner: 'owner'}}]
   ])('refuses a missing required key, naming it: %s', (key, input) => {
     expect(readConfig(input)).toEqual({invalid: [key]});
+  });
+
+  it('names an inherited key of timings once', () => {
+    expect(readConfig({...REQUIRED, timings: {toString: 'x'}})).toEqual({invalid: ['timings.toString']});
   });
 
   it('names every missing key of an empty input', () => {
@@ -111,6 +115,8 @@ describe('readConfig', () => {
     ['pullRequest.closeOn', {pullRequest: {closeOn: true}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '[bad'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[[:digit:]]+-[[:alnum:]-]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[a-z[:digit:]-]+$'}}],
+    ['pullRequest.issueBranch', {pullRequest: {issueBranch: /^[0-9]+-[^[:space:]]+$/}}],
     ['labels.notReady', {labels: {run: 'autonomy-run', notReady: ['']}}],
     ['labels.classes', {labels: {run: 'autonomy-run', notReady: ['x'], classes: ['S', '']}}],
     ['trustedAssociations', {trustedAssociations: ['OWNER', '']}],
@@ -130,12 +136,12 @@ describe('readConfig', () => {
 
 describe('trellisPreset', () => {
   it('maps the three keys of trellis.config', () => {
-    const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^issue-[0-9]+$', 'project.locale': 'es'});
-    expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: '^issue-[0-9]+$'}});
+    const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^[0-9]+-[a-z]+$', 'project.locale': 'es'});
+    expect(preset).toEqual({locale: 'es', labels: {run: 'autonomy-run'}, pullRequest: {issueBranch: '^[0-9]+-[a-z]+$'}});
   });
 
   it('compiles an issue branch given as text, as trellisPreset passes it', () => {
-    expect(valid({...REQUIRED, pullRequest: {issueBranch: '^issue-[0-9]+$'}}).pullRequest.issueBranch).toEqual(/^issue-[0-9]+$/);
+    expect(valid({...REQUIRED, pullRequest: {issueBranch: '^[0-9]+-[a-z]+$'}}).pullRequest.issueBranch).toEqual(/^[0-9]+-[a-z]+$/);
   });
 
   it('passes on a locale or an issue branch trellis.config got wrong, which readConfig then names', () => {
@@ -149,7 +155,8 @@ describe('trellisPreset', () => {
 
   it('merges into an input readConfig accepts, the consumer adding what trellis does not say', () => {
     const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'project.locale': 'es'});
-    const config = valid({...REQUIRED, ...preset, labels: {...preset.labels, notReady: ['not-ready']}});
+    const input: DispatcherConfigInput = {...REQUIRED, ...preset, labels: {...preset.labels, notReady: ['not-ready']}};
+    const config = valid(input);
     expect(config.locale).toBe('es');
     expect(config.labels.run).toBe('autonomy-run');
   });

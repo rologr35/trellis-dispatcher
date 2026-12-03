@@ -197,7 +197,7 @@ describe('the GitHub client of the dispatcher', () => {
     expect((await api.comments(1)).data?.map(each => each.body)).toEqual(['', 'x']);
   });
 
-  it('never reads a rate limit or an archived repository as a bad token', async () => {
+  it('reads as a bad token only a 401 or a 403 that names the token', async () => {
     fetchMock.mockResolvedValueOnce(new Response('You have exceeded a secondary rate limit', {status: 403}));
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
     fetchMock.mockResolvedValueOnce(new Response('{}', {status: 403, headers: {'x-ratelimit-remaining': '0'}}));
@@ -206,6 +206,8 @@ describe('the GitHub client of the dispatcher', () => {
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
     fetchMock.mockResolvedValueOnce(new Response('Repository was archived so is read-only.', {status: 403}));
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(false);
+    fetchMock.mockResolvedValueOnce(new Response('Unable to create comment because issue is locked.', {status: 403}));
+    expect((await api.comment(1, 'x')).invalidCredential).toBe(false);
     fetchMock.mockResolvedValueOnce(new Response('Bad credentials', {status: 401}));
     expect((await api.addLabel(1, 'x')).invalidCredential).toBe(true);
   });

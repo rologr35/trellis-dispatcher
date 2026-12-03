@@ -12,7 +12,8 @@
     "./vocabulary": "./src/vocabulary.ts",
     "./github/webhook": "./src/github/webhook.ts",
     "./github/api": "./src/github/api.ts",
-    "./dependencies": "./src/dependencies.ts"
+    "./dependencies": "./src/dependencies.ts",
+    "./reference": "./src/reference.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

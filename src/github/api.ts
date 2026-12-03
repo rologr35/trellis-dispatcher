@@ -29,9 +29,9 @@ export interface GithubResult<T> {
   data?: T;
   error?: string;
   /**
-   * A 401, or a 403 that is neither a rate limit nor an archived repository: the token expired or
-   * lost a permission. A token that lost the repository itself gets a 404, which GitHub answers
-   * alike for an issue that does not exist, so it is not flagged here.
+   * A 401, or a 403 that names the token: the token expired or lost a permission. A token that
+   * lost the repository itself gets a 404, which GitHub answers alike for an issue that does not
+   * exist, so it is not flagged here.
    */
   invalidCredential?: boolean;
 }
@@ -257,7 +257,7 @@ export class GithubApi {
         ok: false,
         status: response.status,
         error: text.slice(0, ERROR_LENGTH) || `HTTP ${response.status}`,
-        invalidCredential: response.status === 401 || (response.status === 403 && !refusedForAnotherReason(response, text))
+        invalidCredential: response.status === 401 || (response.status === 403 && namesTheToken(response, text))
       };
     }
     let payload: unknown;
@@ -312,14 +312,16 @@ function readComment(payload: unknown): GithubComment {
 }
 
 /**
- * Whether a 403 says nothing about the token: a rate limit, primary or secondary, or a repository
- * archived, so read only.
+ * Whether a 403 is about the token: GitHub names it (`Resource not accessible by personal access
+ * token`, `Bad credentials`, an SSO the token was not authorized for). A rate limit, an archived
+ * repository, a locked issue and any other refusal are not.
  * @param response - The response
  * @param text - Its body
- * @returns Whether GitHub refused for a reason other than the token
+ * @returns Whether the token lost a permission
  */
-function refusedForAnotherReason(response: Response, text: string): boolean {
-  return response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') || /rate limit|archived/i.test(text);
+function namesTheToken(response: Response, text: string): boolean {
+  if(response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')) return false;
+  return /resource not accessible by|bad credentials|SAML|SSO/i.test(text) || response.headers.has('x-github-sso');
 }
 
 function listOf(value: unknown): unknown[] {

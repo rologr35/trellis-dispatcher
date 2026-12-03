@@ -14,7 +14,15 @@ describe('issueReferences', () => {
     ]);
   });
 
-  it('reads no number that is not an issue reference', () => {
-    expect(issueReferences('v1.2, 3 issues, https://github.com/owner/repo/pull/6', REPOSITORY)).toEqual([]);
+  it('reads a pull request URL, whose number GitHub shares with the issues', () => {
+    expect(issueReferences('https://github.com/owner/repo/pull/6', REPOSITORY)).toEqual([{own: true, number: 6, key: 'Owner/repo#6'}]);
+  });
+
+  it('reads no number that is not an issue reference, a URL fragment included', () => {
+    expect(issueReferences('v1.2, 3 issues, https://example.com/docs/a.b#3, https://example.com/page#4', REPOSITORY)).toEqual([]);
+  });
+
+  it('spells another repository in lower case, so one issue written twice is one key', () => {
+    expect(issueReferences('Other/Repo#3 other/repo#3', REPOSITORY).map(each => each.key)).toEqual(['other/repo#3', 'other/repo#3']);
   });
 });

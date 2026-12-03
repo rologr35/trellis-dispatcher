@@ -46,7 +46,10 @@ export interface DispatcherConfig {
   /** The `author_association` values whose text counts: a plan, a stop mark, a dependency line. */
   trustedAssociations: readonly string[];
   pullRequest: {
-    /** trellis: `git.issueBranch`; the issue is the leading number of the branch. */
+    /**
+     * trellis: `git.issueBranch`. The issue is the number before the branch's first dash, as
+     * trellis's hooks read it, so a shape that does not start with it (`issue-12`) names no issue.
+     */
     issueBranch: RegExp;
     closeOn: {opened: boolean; label?: string;};
     /** False where trellis's workflow closes the issues a pull request declares. */
@@ -59,7 +62,8 @@ export interface DispatcherConfig {
 /** What a consumer passes: the required keys, and any default it changes. */
 export interface DispatcherConfigInput {
   repository: Repository;
-  locale?: Locale;
+  /** `en` or `es`. A string, so the value `trellis.config` writes passes; readConfig refuses any other by name. */
+  locale?: string;
   timeZone?: string;
   start?: 'person' | 'label';
   labels: {
@@ -133,7 +137,7 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
 const COUNTS: readonly string[] = ['cronMinutes', 'maxRetries'];
 
 /** A POSIX bracket class, which bash reads in `git.issueBranch` and JavaScript does not. */
-const POSIX_CLASS = /\[\[:[a-z]+:\]/;
+const POSIX_CLASS = /\[:[a-z]+:\]/;
 
 /**
  * Checks a consumer's configuration and fills its defaults.
@@ -177,7 +181,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   if(closeOnGiven.label !== undefined && !nonEmpty(closeOnGiven.label)) invalid.push('pullRequest.closeOn.label');
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
-    if(!(key in DEFAULTS.timings)) continue;
+    if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
     if(typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (COUNTS.includes(key) && !Number.isInteger(value))) invalid.push(`timings.${key}`);
   }
   if(invalid.length > 0) return {invalid};
@@ -186,7 +190,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   return {
     config: {
       repository: {owner: valid.repository.owner, name: valid.repository.name},
-      locale: valid.locale ?? DEFAULTS.locale,
+      locale: (valid.locale ?? DEFAULTS.locale) as Locale,
       timeZone: valid.timeZone ?? DEFAULTS.timeZone,
       start: valid.start ?? DEFAULTS.start,
       labels: {
@@ -286,7 +290,7 @@ function unknownKeys(given: Record<string, unknown>): string[] {
  * @returns The pattern, or null when it is neither one nor a source that compiles
  */
 function patternOf(value: unknown): RegExp | null {
-  if(value instanceof RegExp) return value;
+  if(value instanceof RegExp) return POSIX_CLASS.test(value.source) ? null : value;
   if(typeof value !== 'string' || value === '' || POSIX_CLASS.test(value)) return null;
   try {
     return new RegExp(value);

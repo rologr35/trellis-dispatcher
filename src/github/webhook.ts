@@ -334,14 +334,9 @@ export function branchIssue(branch: string, issueBranch: RegExp): number | null 
 }
 
 /**
- * The names of the labels a delivery carried, the ones it did not spell out left aside.
- * @param labels - The labels as the delivery carried them
- * @returns The names
- */
-/**
- * The names of a payload's labels.
+ * The names of the labels a delivery or a response carried, the ones it did not spell out left aside.
  * @param labels - The labels as GitHub sent them
- * @returns Their names
+ * @returns The names
  */
 export function labelNames(labels: unknown): string[] {
   return (Array.isArray(labels) ? labels : []).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string');
