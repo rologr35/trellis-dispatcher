@@ -321,7 +321,7 @@ function readComment(payload: unknown): GithubComment {
  */
 function namesTheToken(response: Response, text: string): boolean {
   if(response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')) return false;
-  return /resource not accessible by|bad credentials|SAML|SSO/i.test(text) || response.headers.has('x-github-sso');
+  return /resource not accessible by|bad credentials|\bSAML\b|\bSSO\b/i.test(text) || response.headers.has('x-github-sso');
 }
 
 function listOf(value: unknown): unknown[] {
