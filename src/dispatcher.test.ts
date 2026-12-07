@@ -461,6 +461,21 @@ describe('the first fire reads the issue again', () => {
     expect(await (await h.send('issues', labeled())).text()).toBe('fired run-s');
     expect(lastRow(h.store)).toMatchObject({kind: 'fire', class: 'S', routine: 'run-s'});
   });
+
+  it('asks the brake again about a class that changed, with what the issue carries now', async () => {
+    const brake = vi.fn(async (asked: {classes: string[];}) => (asked.classes.includes('S') ? 'no S today' : null));
+    const h = harness({hooks: {brake}, github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'S']}}}});
+    expect(await (await h.send('issues', labeled())).text()).toBe('skipped: no S today');
+    expect(brake).toHaveBeenLastCalledWith(expect.objectContaining({labels: ['autonomy-run', 'S'], classes: ['S'], sender: 'alice'}), expect.anything());
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: 7, class: 'S', outcome: 'no S today'});
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('asks the brake once about a class that did not change', async () => {
+    const brake = vi.fn(async () => null);
+    await started({hooks: {brake}});
+    expect(brake).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('a pull request from a fork', () => {
@@ -1142,6 +1157,16 @@ describe('scheduled: a hold whose label removal failed', () => {
     await h.tick();
     expect(writes(h)).toEqual(['removeLabel', 'addLabel', 'addLabel']);
     expect(await h.store.heldForDependency()).toEqual([]);
+  });
+
+  it('alerts a put-back that keeps failing again on the next day, with the label already off', async () => {
+    const {h, failing} = await stuck();
+    failing.addLabel = 500;
+    await h.tick();
+    await h.tick();
+    await h.tick(24 * 60);
+    const alert = messages(h.config).releaseFailed({issue: 7}, 'addLabel 500 addLabel failed');
+    expect(h.notifier.sent).toEqual([alert, alert]);
   });
 
   it('releases nothing while the dependency is open', async () => {

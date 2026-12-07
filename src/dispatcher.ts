@@ -58,7 +58,10 @@ export interface DispatcherHooks {
   route?(request: Request, url: URL, ctx: Ctx): Promise<Response | null>;
   /** A GitHub event the core does not read. */
   otherEvent?(event: string, payload: unknown, ctx: Ctx): Promise<Response | null>;
-  /** A reason to skip a run label, asked before its thread is read. */
+  /**
+   * A reason to skip a run label, asked before its thread is read, and again after the read when the
+   * issue then carries another class, with the labels and the class it carries now.
+   */
   brake?(labeled: LabeledIssue, ctx: Ctx): Promise<string | null>;
   /** A reason to hold a run label, asked after the core's holds. It makes its own writes. */
   hold?(thread: IssueThread, ctx: Ctx): Promise<string | null>;
@@ -308,6 +311,11 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
     return skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx);
   }
   const {issueClass, routine} = fresh;
+  if(issueClass !== decision.issueClass) {
+    // The brake judged the delivery's class: the one that would fire now is put to it too.
+    const rebraked = await hooks.brake?.({...labeled, labels: read.thread.issue.labels, classes: [issueClass]}, ctx) ?? null;
+    if(rebraked !== null) return skip(deliveryId, {...subject, issueClass, outcome: rebraked}, ctx);
+  }
   const held = await holdOf(read.thread, {...ctx, github: ctx.github});
   if(held) return skip(deliveryId, {...subject, issueClass, outcome: held.outcome, detail: held.detail}, ctx);
   const hooked = await hooks.hold?.(read.thread, ctx) ?? null;
@@ -749,7 +757,9 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
       return;
     }
     const waiting = await openDependencies(thread, {...ctx, github});
-    const kept = waiting.length === 0 && thread.issue.labels.includes(run) && await store.holdKeptLabel(issue);
+    // `release` outlives the label: a release that took it off and could not put it back is still one.
+    const release = waiting.length === 0 && await store.holdKeptLabel(issue);
+    const kept = release && thread.issue.labels.includes(run);
     const judged = kept ? {...thread.issue, labels: thread.issue.labels.filter(label => label !== run)} : thread.issue;
     const verdict = dependencyVerdict(judged, waiting, config);
     if(verdict.act === 'none') return;
@@ -759,7 +769,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     const unwritten = async (call: string, result: GithubResult<null>) => {
       const failure = `${call} ${failureOf(result)}`;
       await failed(failure);
-      if(kept) await alertOnce(ctx, `${UNBLOCK_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.releaseFailed({issue}, failure));
+      if(release) await alertOnce(ctx, `${UNBLOCK_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.releaseFailed({issue}, failure));
       if(result.invalidCredential) {
         refused = true;
         await invalidToken(ctx, now);

@@ -143,7 +143,7 @@ Before it fires, the core reads the issue and its comments once. When no trusted
 
 Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding.
 
-`hooks.brake` can skip a run before the thread is read. `hooks.hold` can hold it after the core's holds, and makes its own writes.
+`hooks.brake` can skip a run before the thread is read, and is asked again when the read shows another class. `hooks.hold` can hold it after the core's holds, and makes its own writes.
 
 When a held issue's dependencies all close, `start` decides what happens:
 
@@ -172,7 +172,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 |---|---|
 | `route` | A route the core does not serve. |
 | `otherEvent` | A GitHub event the core does not read. |
-| `brake` | A run label, before the thread is read: a reason skips it. |
+| `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
 | `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
@@ -249,6 +249,7 @@ No new migration.
 - A declared close skips pull requests.
 - A hold that could not take the run label off is released once its dependencies close.
 - A pull request from a fork closes no fire.
+- `hooks.brake` is asked again when the read before a fire shows another class than the delivery.
 - The finish secret is compared by its digest, so its length does not leak.
 
 What a consumer may have to change:
