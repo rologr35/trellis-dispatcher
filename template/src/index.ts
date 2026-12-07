@@ -50,8 +50,9 @@ export default {
   async fetch(request, env) {
     const built = dispatcherOf(env);
     if('invalid' in built) {
+      // The keys go to the log only: the answer reaches whoever calls, signed or not.
       console.error(`invalid configuration: ${built.invalid.join(', ')}`);
-      return new Response(`invalid configuration: ${built.invalid.join(', ')}`, {status: 500});
+      return new Response('invalid configuration', {status: 500});
     }
     return built.dispatcher.fetch(request, env, depsOf(env));
   },

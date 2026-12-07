@@ -25,9 +25,10 @@ jobs:
       - run: npm test
 
   # The template bundles as a consumer's Worker would: `wrangler deploy --dry-run` needs no account.
-  # wrangler is pinned to the version the workers pool locks, run through npx: as a devDependency it
-  # asks for @cloudflare/workers-types ^5, against the ^4 the package pins. npx runs outside the
-  # project: inside, it finds that version nested under the pool, whose bin is not linked, and fails.
+  # wrangler is the version the lockfile holds under the workers pool, run through npx: as a root
+  # devDependency it asks for @cloudflare/workers-types ^5, against the ^4 the suites run on. npx
+  # runs outside the project: inside, it finds that version nested under the pool, whose bin is not
+  # linked, and fails.
   template:
     runs-on: ubuntu-24.04
     steps:
@@ -37,7 +38,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx --yes wrangler@4.124.0 deploy --dry-run --config "$GITHUB_WORKSPACE/template/wrangler.jsonc" --outdir "$RUNNER_TEMP/template"
+      - run: npx --yes "wrangler@$(node -p "require('$GITHUB_WORKSPACE/package-lock.json').packages['node_modules/@cloudflare/vitest-pool-workers/node_modules/wrangler'].version")" deploy --dry-run --config "$GITHUB_WORKSPACE/template/wrangler.jsonc" --outdir "$RUNNER_TEMP/template"
         working-directory: ${{ runner.temp }}
         env:
           WRANGLER_SEND_METRICS: 'false'

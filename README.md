@@ -36,7 +36,7 @@ Start from [`template/`](template/), the smallest Worker that wires the core. Co
 
 3. Set the variables of `wrangler.jsonc` (below) and the [secrets](#secrets), then `npx wrangler deploy`.
 
-The Worker hands the dispatcher its `deps` on every call: the store (`new D1EventStore(env.DB)`), `fetch`, and the clock. The global `fetch` passes as it is, or bound, as the template does.
+The Worker hands the dispatcher its `deps` on every call: the store (`new D1EventStore(env.DB)`), `fetch`, and the clock. Pass `fetch.bind(globalThis)`, as the template does: a hook that calls `ctx.deps.fetch(…)` calls it as a method of `deps`, and a Worker's unbound global `fetch` then throws "Illegal invocation". The core itself calls it with no `this`.
 
 The root, `trellis-dispatcher`, exports every module. Each module also has its own subpath (`trellis-dispatcher/config`, `trellis-dispatcher/dispatcher`, and so on; see `exports` in `package.json`). `trellis-dispatcher/testing` holds the fakes for a suite and is not in the root.
 
@@ -206,7 +206,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `HOLD_NO_GATES` | `plan incomplete: 1 item, no Gates line` |
 <!-- /outcomes -->
 
-The `HOLD_*` values are prefixes: the rest of the outcome names the dependency or the gates. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
+`HOLD_WAITING`, `HOLD_GATE` and `HOLD_PLAN` are prefixes: the rest of the outcome names the dependencies, the gates, or what the plan lacks. `HOLD_NO_GATES_LINE` only ever ends an outcome, and `HOLD_NO_GATES` is a whole one. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
 
 ## Testing
 
