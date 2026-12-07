@@ -809,18 +809,31 @@ describe('scheduled: retryRejected', () => {
     expect(await h.store.heldForDependency()).toEqual([7]);
   });
 
-  it('retries the routine of the class the issue carries now, and withdraws one with no class', async () => {
-    const {h} = await refused();
+  it('withdraws a refused fire whose issue changed class, and fires no other routine for it', async () => {
+    const {h, id} = await refused();
     h.deps.fetch = recordingFetch(fireFixtures());
     await h.github.removeLabel(7, 'M');
     await h.github.addLabel(7, 'S');
     await h.tick();
-    expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>).map(each => each.url)).toEqual(['https://fire.example/run-s/alice']);
-    expect(lastRow(h.store)).toMatchObject({kind: 'fire', routine: 'run-s', class: 'S', outcome: OUTCOME_FIRED});
-    const other = await refused();
-    await other.h.github.removeLabel(7, 'M');
-    await other.h.tick();
-    expect(lastRow(other.h.store)).toMatchObject({outcome: OUTCOME_WITHDRAWN, detail: '#7: no class label'});
+    expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>)).toEqual([]);
+    expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, outcome: OUTCOME_WITHDRAWN, routine: 'run-m', detail: expect.stringMatching(/^#7: .*run-s/)});
+  });
+
+  it('withdraws a refused fire whose issue lost its class', async () => {
+    const {h} = await refused();
+    await h.github.removeLabel(7, 'M');
+    await h.tick();
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_WITHDRAWN, detail: '#7: no class label'});
+  });
+
+  it('alerts a token refused on the re-read even when the retry then has no target', async () => {
+    let target = true;
+    const failing: NonNullable<FakeGithubData['failing']> = {};
+    const {h} = await refused({github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, failing}, config: {targets: routine => (target ? {url: `https://fire.example/${routine}`, token: 't'} : null)}});
+    failing.issue = 401;
+    target = false;
+    await h.tick();
+    expect(h.notifier.sent).toContain(messages(h.config).invalidToken());
   });
 
   it('goes on to the next fire when one throws', async () => {
