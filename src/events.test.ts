@@ -99,12 +99,19 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(after.created_at > before.created_at).toBe(true);
     });
 
-    it('claims a rejected delivery again as a pending skip, which ends no hold', async () => {
+    it('claims a rejected delivery again as a pending fire, which ends no hold', async () => {
       await refused('d-1');
       await store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`});
       expect(await store.claim('d-1')).toBe(true);
-      expect((await rows())[0]).toMatchObject({kind: 'skip', outcome: OUTCOME_PENDING});
+      expect((await rows())[0]).toMatchObject({kind: 'fire', outcome: OUTCOME_PENDING, routine: 'run-m'});
       expect(await store.heldForDependency()).toEqual([7]);
+    });
+
+    it('keeps an older refused fire out of rejectedFires while a later one is claimed again', async () => {
+      await refused('d-0');
+      await refused('d-1');
+      expect(await store.claim('d-1')).toBe(true);
+      expect(await store.rejectedFires(EARLIER())).toEqual([]);
     });
   });
 

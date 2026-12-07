@@ -64,7 +64,6 @@ export class MemoryEventStore implements EventStore {
       return true;
     }
     if(existing.outcome !== OUTCOME_REJECTED) return false;
-    existing.kind = 'skip';
     existing.outcome = OUTCOME_PENDING;
     existing.created_at = this.#stamp();
     existing.alerted_at = null;
@@ -127,7 +126,7 @@ export class MemoryEventStore implements EventStore {
     const waits = (row: EventRow) => (row.outcome ?? '').startsWith(HOLD_WAITING);
     const held = this.rows.filter(row => row.kind === 'skip' && row.issue !== null && waits(row)
       && !this.rows.some(later => later.issue === row.issue && isLater(later, row)
-        && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
+        && ((later.kind === 'fire' && later.outcome !== OUTCOME_PENDING) || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
     return [...new Set(held.map(row => row.issue ?? 0))].sort((a, b) => a - b);
   }
 
@@ -180,7 +179,7 @@ export interface GithubCall {
 
 /**
  * A failure of the fake GitHub client: a status, which flags `invalidCredential` for a 401 or a
- * 403 as the real client does for a token refused, or the status with the flag given.
+ * 403 as the real client does for a token refused, or the status with the flag given otherwise.
  */
 export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
 
@@ -229,18 +228,22 @@ export class FakeGithub implements GithubClient {
 
   readonly #data: FakeGithubData;
 
+  /** The labels of each issue it holds, as `addLabel` and `removeLabel` leave them. */
+  readonly #labels = new Map<number, string[]>();
+
   /**
    * A client over some data.
    * @param data - What it answers
    */
   constructor(data: FakeGithubData = {}) {
     this.#data = data;
+    for(const [issue, fields] of Object.entries(data.issues ?? {})) this.#labels.set(Number(issue), [...fields.labels ?? []]);
   }
 
   async issue(issue: number): Promise<GithubResult<GithubIssue>> {
     return this.#answer('issue', [issue], () => {
       const found = this.#data.issues?.[issue];
-      return found ? githubIssue({number: issue, ...found}) : undefined;
+      return found ? githubIssue({number: issue, ...found, labels: [...this.#labels.get(issue) ?? []]}) : undefined;
     });
   }
 
@@ -249,7 +252,7 @@ export class FakeGithub implements GithubClient {
   }
 
   async close(issue: number, reason: 'completed' | 'not_planned' = 'completed'): Promise<GithubResult<GithubIssue>> {
-    return this.#answer('close', [issue, reason], () => githubIssue({number: issue, ...this.#data.issues?.[issue], open: false}));
+    return this.#answer('close', [issue, reason], () => githubIssue({number: issue, ...this.#data.issues?.[issue], labels: [...this.#labels.get(issue) ?? []], open: false}));
   }
 
   async comment(issue: number, body: string): Promise<GithubResult<null>> {
@@ -257,13 +260,21 @@ export class FakeGithub implements GithubClient {
   }
 
   async addLabel(issue: number, label: string): Promise<GithubResult<null>> {
-    return this.#answer('addLabel', [issue, label], () => null);
+    return this.#answer('addLabel', [issue, label], () => {
+      const labels = this.#labels.get(issue);
+      if(labels && !labels.includes(label)) labels.push(label);
+      return null;
+    });
   }
 
   async removeLabel(issue: number, label: string): Promise<GithubResult<null>> {
     return this.#answer('removeLabel', [issue, label], () => {
-      const labels = this.#data.issues?.[issue]?.labels;
-      return labels && !labels.includes(label) ? undefined : null;
+      const labels = this.#labels.get(issue);
+      if(!labels) return null;
+      const at = labels.indexOf(label);
+      if(at === -1) return undefined;
+      labels.splice(at, 1);
+      return null;
     });
   }
 
@@ -283,11 +294,11 @@ export class FakeGithub implements GithubClient {
     const failing = this.#data.failing?.[method];
     if(failing !== undefined) {
       const status = typeof failing === 'number' ? failing : failing.status;
-      const invalidCredential = typeof failing === 'number' ? status === 401 || status === 403 : failing.invalidCredential;
-      return {ok: false, status, error: `${method} failed`, ...invalidCredential === undefined ? {} : {invalidCredential}};
+      const invalidCredential = typeof failing === 'number' ? undefined : failing.invalidCredential;
+      return {ok: false, status, error: `${method} failed`, invalidCredential: invalidCredential ?? (status === 401 || status === 403)};
     }
     const data = read();
-    return data === undefined ? {ok: false, status: 404, error: 'Not Found'} : {ok: true, status: 200, data};
+    return data === undefined ? {ok: false, status: 404, error: 'Not Found', invalidCredential: false} : {ok: true, status: 200, data};
   }
 }
 
@@ -312,7 +323,7 @@ export interface RecordedRequest {
 }
 
 /** The statuses a response cannot carry a body with. */
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 /** A fetch that records each request it receives. */
 export type RecordingFetch = typeof fetch & {readonly requests: RecordedRequest[];};

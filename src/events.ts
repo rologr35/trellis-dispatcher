@@ -107,7 +107,9 @@ export interface DeliveryOutcome {
 export interface EventStore {
   /**
    * Claims a delivery, so a redelivery is not decided twice. A delivery whose row was rejected is
-   * claimed again: back to pending, its moment renewed and its alert cleared.
+   * claimed again: back to pending, its moment renewed and its alert cleared. It stays a fire of its
+   * routine and subject until `complete` writes over it, so an older refused fire it followed is
+   * not retried meanwhile.
    * @param deliveryId - The delivery
    * @returns Whether this call claimed it
    */
@@ -158,8 +160,8 @@ export interface EventStore {
    */
   outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined>;
   /**
-   * The issues held for a dependency that nothing has decided since: no fire, and no skip but
-   * another wait or a pending claim. Whether each is still open is the caller's to check.
+   * The issues held for a dependency that nothing has decided since: no fire but a pending claim,
+   * and no skip but another wait or a pending claim. Whether each is still open is the caller's to check.
    * @returns The issue numbers, ascending
    */
   heldForDependency(): Promise<number[]>;
@@ -289,7 +291,7 @@ export class D1EventStore implements EventStore {
 
   async claim(deliveryId: string): Promise<boolean> {
     const result = await this.#db.prepare(`INSERT INTO events (kind, delivery_id, outcome) VALUES ('skip', ?1, '${OUTCOME_PENDING}')
-      ON CONFLICT (delivery_id) DO UPDATE SET kind = 'skip', outcome = '${OUTCOME_PENDING}', created_at = ${NOW}, alerted_at = NULL
+      ON CONFLICT (delivery_id) DO UPDATE SET outcome = '${OUTCOME_PENDING}', created_at = ${NOW}, alerted_at = NULL
       WHERE events.outcome = '${OUTCOME_REJECTED}'`).bind(deliveryId).run();
     return result.meta.changes > 0;
   }
@@ -360,7 +362,7 @@ export class D1EventStore implements EventStore {
     const {results} = await this.#db.prepare(`SELECT DISTINCT r.issue FROM events r
       WHERE r.kind = 'skip' AND r.issue IS NOT NULL AND ${opensWith('r.outcome')}
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.issue = r.issue AND ${LATER_THAN}
-          AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}')))
+          AND ((l.kind = 'fire' AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}') OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}')))
       ORDER BY r.issue`).bind(HOLD_WAITING, HOLD_WAITING, HOLD_WAITING, HOLD_WAITING).all<{issue: number;}>();
     return results.map(row => row.issue);
   }

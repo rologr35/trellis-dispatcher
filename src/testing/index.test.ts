@@ -35,10 +35,19 @@ describe('FakeGithub', () => {
     expect((await github.addLabel(1, 'x')).invalidCredential).toBe(false);
   });
 
-  it('answers a 404 for a label not on an issue it knows', async () => {
+  it('answers a 404 for a label not on an issue it knows, as its labels change', async () => {
     const github = new FakeGithub({issues: {7: {labels: ['M']}}});
-    expect(await github.removeLabel(7, 'autonomy-run')).toMatchObject({ok: false, status: 404});
+    expect(await github.removeLabel(7, 'autonomy-run')).toMatchObject({ok: false, status: 404, invalidCredential: false});
     expect((await github.removeLabel(7, 'M')).ok).toBe(true);
+    expect((await github.removeLabel(7, 'M')).status).toBe(404);
+    await github.addLabel(7, 'autonomy-run');
+    expect((await github.issue(7)).data?.labels).toEqual(['autonomy-run']);
+    expect((await github.removeLabel(7, 'autonomy-run')).ok).toBe(true);
+  });
+
+  it('flags the object form of a 401 or 403 unless told otherwise', async () => {
+    const github = new FakeGithub({failing: {comment: {status: 403}}});
+    expect((await github.comment(1, 'x')).invalidCredential).toBe(true);
   });
 });
 
