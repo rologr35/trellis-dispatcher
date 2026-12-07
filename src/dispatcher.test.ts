@@ -452,6 +452,7 @@ describe('POST /runs/finish', () => {
     ['neither issue nor ref', {routine: 'run-m', outcome: 'pr'}],
     ['no routine', {...report, routine: ''}],
     ['a routine too long', {...report, routine: 'r'.repeat(101)}],
+    ['a blank routine', {...report, routine: '   '}],
     ['an unknown outcome', {...report, outcome: 'merged'}]
   ])('refuses %s with 400', async (_name, body) => {
     expect((await harness().post('/runs/finish', body)).status).toBe(400);

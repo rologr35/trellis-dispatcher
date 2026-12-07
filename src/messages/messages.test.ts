@@ -194,7 +194,7 @@ describe('gateHold', () => {
     expect(es.gateHold(['money', ''])).toBe([
       'El dispatcher no lanza autonomy-run: el plan nombra un hard gate, que nunca corre solo.',
       '',
-      '- Gates: money',
+      '- Gates: `money`',
       '- Gates: (línea vacía)',
       '',
       'Lo hace una persona en su sesión: cada línea `Gates:` del plan y de sus enmiendas cuenta, así que una enmienda no la levanta.'
@@ -205,10 +205,25 @@ describe('gateHold', () => {
     expect(en.gateHold(['money'])).toBe([
       'The dispatcher does not fire autonomy-run: the plan names a hard gate, which never runs alone.',
       '',
-      '- Gates: money',
+      '- Gates: `money`',
       '',
       'A person does it in their session: every `Gates:` line of the plan and its amendments counts, so an amendment does not lift it.'
     ].join('\n'));
+  });
+});
+
+describe('a gate value', () => {
+  it('reads as written, in a code span', () => {
+    const text = en.gateHold(['**none**', '__init__']);
+    expect(text).toContain('- Gates: `**none**`');
+    expect(text).toContain('- Gates: `__init__`');
+  });
+
+  it('holding a backtick, is fenced with a longer run, as CommonMark does', () => {
+    const text = en.gateHold(['a `b` c', 'x``y', '`edge']);
+    expect(text).toContain('- Gates: ``a `b` c``');
+    expect(text).toContain('- Gates: ```x``y```');
+    expect(text).toContain('- Gates: `` `edge ``');
   });
 });
 

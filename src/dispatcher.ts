@@ -1,4 +1,4 @@
-import {type DispatcherConfig, isTrusted, NAME_LENGTH, type Target} from './config';
+import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {notReadyLabel, REASONS} from './dependencies';
 import {type DispatchEvent, type EventStore, type FireQuery, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED} from './events';
 import {cloudSession, fireRoutine} from './fire';
@@ -63,7 +63,10 @@ export interface DispatcherHooks {
   deferRefused?(status: number, ctx: Ctx): Promise<boolean>;
   /** Every pull request delivery `parsePullRequestState` reads, redeliveries included. */
   onPullRequest?(state: PullRequestState, ctx: Ctx): Promise<void>;
-  /** A run's report, after the core logged it, with the body as sent. */
+  /**
+   * A run's report, after the core logged it, with the body as sent, but for one key: a `session_url`
+   * off the cloud session host is blanked to undefined, and one the run did not send stays absent.
+   */
   onFinish?(finish: FinishReport, raw: Record<string, unknown>, ctx: Ctx): Promise<void>;
 }
 
@@ -86,7 +89,6 @@ export const OUTCOME_MERGED = 'merged';
 
 /** The outcomes a run reports its end with. */
 export const FINISH_OUTCOMES = ['pr', 'planned', 'amended', 'noop', 'stopped', 'error'] as const;
-
 
 /** How many lines of a stop comment its close keeps, and how long. */
 const COMMENT_DETAIL_LINES = 2;
@@ -418,7 +420,7 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   if(issue !== undefined && !positiveInteger(issue)) return badRequest('issue must be a positive integer');
   if(ref !== undefined && !shortString(ref, NAME_LENGTH)) return badRequest('ref must be a short string');
   if(issue === undefined && ref === undefined) return badRequest('issue or ref is required');
-  if(!shortString(routine, NAME_LENGTH)) return badRequest('routine must be a short string');
+  if(!isRoutineName(routine)) return badRequest('routine must be a short string');
   if(typeof outcome !== 'string' || !(FINISH_OUTCOMES as readonly string[]).includes(outcome)) return badRequest(`outcome must be one of ${FINISH_OUTCOMES.join(', ')}`);
   const report: FinishReport = {
     issue: issue as number | undefined,

@@ -183,7 +183,7 @@ export function messages(config: MessageConfig): Messages {
     logFailed: (subject, routine, outcome, error) => lines(`${[name(subject), routine].filter(Boolean).join(' ')}: ${words.logFailed(outcome, error)}`, link(subject.issue)),
     sessionLine: (sessionUrl, routine, now) => words.sessionLine(sessionUrl, routine, localMinute(now, config.timeZone)),
     dependencyWait: named => words.dependencyWait(named.join(', '), run, named.length > 1),
-    gateHold: gates => [words.gateHold(run), '', ...gates.map(gate => `- Gates: ${gate || words.emptyLine}`), '', words.gateHoldNext].join('\n'),
+    gateHold: gates => [words.gateHold(run), '', ...gates.map(gate => `- Gates: ${gate ? codeSpan(gate) : words.emptyLine}`), '', words.gateHoldNext].join('\n'),
     planHold: () => [words.planHold(run), '', words.planHoldNext(run, notReady[0])].join('\n'),
     withdrawn: words.withdrawn
   };
@@ -215,4 +215,17 @@ function localMinute(now: Date, timeZone: string): string {
  */
 function lines(...parts: (string | undefined)[]): string {
   return parts.filter(Boolean).join('\n');
+}
+
+/**
+ * A value as a Markdown code span, shown as written: fenced with one backtick more than its longest
+ * run of backticks, and padded with a space when it starts or ends with one, as CommonMark reads it.
+ * @param value - The value
+ * @returns The code span
+ */
+function codeSpan(value: string): string {
+  const longest = Math.max(0, ...[...value.matchAll(/`+/g)].map(run => run[0].length));
+  const fence = '`'.repeat(longest + 1);
+  const pad = value.startsWith('`') || value.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${value}${pad}${fence}`;
 }

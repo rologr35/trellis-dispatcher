@@ -18,6 +18,10 @@ export interface RoutineTarget {
 export interface FireResult {
   ok: boolean;
   status: number;
+  /**
+   * The session URL an accepted fire answers, only when it is a cloud session's
+   * (`https://claude.ai/code/<id>`): a URL on any other host is dropped, never returned.
+   */
   sessionUrl?: string;
   error?: string;
 }
