@@ -1,0 +1,236 @@
+# trellis-dispatcher
+
+The dispatcher of trellis's Autonomy module, as a core a Cloudflare Worker imports. When a person puts the run label on an issue, it fires the routine of the issue's class, with the text `#<n>`. It logs each fire in a D1 table, and closes it from what GitHub says: a pull request from the issue's branch, a stop mark, or the run label taken off. A cron sweeps the fires that never reported their end, retries the refused ones, and puts the run label back when an issue's dependencies close.
+
+The core never merges. See [What the core never does](#what-the-core-never-does).
+
+## Install
+
+The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
+
+```bash
+npm install github:rologr35/trellis-dispatcher#v0.1.0
+npm install --save-dev wrangler @cloudflare/workers-types
+```
+
+Start from [`template/`](template/), the smallest Worker that wires the core. Copy `template/wrangler.jsonc` and `template/src/index.ts` into your project, then:
+
+1. Copy the core's migrations into your own migrations directory. One directory serves both the core's tables and your own. Each release's notes name the new migrations.
+
+   ```bash
+   mkdir -p migrations && cp node_modules/trellis-dispatcher/migrations/*.sql migrations/
+   ```
+
+2. Create the database. Put the id it prints in `database_id` of `wrangler.jsonc`, then apply the migrations.
+
+   ```bash
+   npx wrangler d1 create trellis-dispatcher
+   npx wrangler d1 migrations apply trellis-dispatcher --remote
+   ```
+
+   A project whose `events` table already exists, from the Worker this core was extracted from, adds only the last column:
+
+   ```sql
+   ALTER TABLE events ADD COLUMN actor TEXT;
+   ```
+
+3. Set the variables of `wrangler.jsonc` (below) and the [secrets](#secrets), then `npx wrangler deploy`.
+
+The Worker hands the dispatcher its `deps` on every call: the store (`new D1EventStore(env.DB)`), `fetch`, and the clock. The global `fetch` passes as it is, or bound, as the template does.
+
+The root, `trellis-dispatcher`, exports every module. Each module also has its own subpath (`trellis-dispatcher/config`, `trellis-dispatcher/dispatcher`, and so on; see `exports` in `package.json`). `trellis-dispatcher/testing` holds the fakes for a suite and is not in the root.
+
+## Configuration
+
+`readConfig(input)` checks a `DispatcherConfigInput` and fills its defaults. It answers `{config}` or `{invalid}`, the paths of the keys that are missing, of the wrong shape, or unknown (a typo is refused by name). The keys, their types and their defaults are in [`src/config.ts`](src/config.ts): `DispatcherConfigInput`, `DispatcherConfig` and `DEFAULTS`.
+
+The required keys:
+
+- `repository`: `{owner, name}`, the one repository the Worker serves.
+- `labels.run`: the label that starts a run (trellis's `autonomy.runLabel`).
+- `labels.notReady`: the labels that say an issue is not ready; the hold of a plan with no `Gates:` line puts the first one.
+- `routines.executor`: the class label to the routine it fires, such as `{S: 'executor-s', M: 'executor-m'}`.
+- `targets(routine, actor, env)`: where a routine fires. `envTargets` reads them from the Worker's secrets (see [Secrets](#secrets)).
+
+The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `timeZone` from the `vars` of `wrangler.jsonc`:
+
+| Variable | Key |
+|---|---|
+| `REPOSITORY_OWNER`, `REPOSITORY_NAME` | `repository` |
+| `RUN_LABEL` | `labels.run` |
+| `NOT_READY_LABEL` | `labels.notReady` |
+| `LOCALE` | `locale` (`en` or `es`) |
+| `TIME_ZONE` | `timeZone` (IANA) |
+
+`timings` set the cadence of the scheduled passes:
+
+- `cronMinutes` must match the cron of `wrangler.jsonc`. `readConfig` cannot see the cron, so nothing ties the two.
+- `readConfig` refuses timings where every retry, plus one tick for its give-up alert, does not fit in `retryWindowHours`.
+- `pendingAfterMinutes` is how long a claimed delivery stays pending before the sweep expires it. The store never expires one younger than `MIN_PENDING_AGE_MINUTES` (`src/time.ts`), so a lower value acts as that floor.
+
+A project that runs trellis writes three of these values once, in `trellis.config`. `trellisPreset` turns them into input:
+
+```ts
+const preset = trellisPreset({
+  'autonomy.runLabel': '…',   // trellis config get autonomy.runLabel
+  'git.issueBranch': '…',     // trellis config get git.issueBranch
+  'project.locale': 'en'      // trellis config get project.locale
+});
+const result = readConfig({...preset, repository, labels: {...preset.labels, notReady}, routines, targets: envTargets});
+```
+
+## Secrets
+
+Every secret is a Worker secret, set with `npx wrangler secret put <NAME>`. The template names them and holds none. A local `wrangler dev` reads them from `.dev.vars`, which git ignores.
+
+| Secret | What it is |
+|---|---|
+| `GITHUB_WEBHOOK_SECRET` | The secret of the GitHub webhook; `POST /github` checks its signature. |
+| `GITHUB_TOKEN` | A fine-grained token to the one repository: issues read and write, pull requests read, metadata read. Without it, a run label is logged as `no github token` and nothing fires. |
+| `FINISH_SECRET` | The bearer of `POST /runs/finish` and `POST /runs/waiting`. Every routine holds it. |
+| `FIRE_URL_<ROUTINE>__<LOGIN>`, `FIRE_TOKEN_<ROUTINE>__<LOGIN>` | The fire URL and token of one person's routine. |
+| `FIRE_URL_<ROUTINE>`, `FIRE_TOKEN_<ROUTINE>` | The routine's fire URL and token when the person who labelled has none of their own. |
+
+`envTargets` upper-cases the routine and the login, and turns any character outside `A-Z0-9` into an underscore: routine `executor-s` of login `alice` is `FIRE_URL_EXECUTOR_S__ALICE`. A level counts only with both its URL and its token set. A fire token spends and signs as the person whose routine it fires.
+
+## The GitHub webhook and the routes
+
+In the repository's settings, add a webhook:
+
+- Payload URL: `https://<your worker>/github`.
+- Content type: `application/json`.
+- Secret: the value of `GITHUB_WEBHOOK_SECRET`.
+- Events: **Issues**, **Issue comments** and **Pull requests**.
+
+The routes of the core, all `POST`:
+
+| Route | Who calls it | Body | Answers |
+|---|---|---|---|
+| `/github` | GitHub | A delivery, signed. `ping` answers `pong`. An event other than the three above goes to `hooks.otherEvent`, or is answered 204. | 401 on a bad signature, 400 on a delivery it cannot read, 502 when a fire is refused. |
+| `/runs/finish` | A routine, at its end | `{issue?, ref?, routine, outcome, detail?, session_url?}`, one of `issue` or `ref`. `outcome` is one of `FINISH_OUTCOMES` (`src/dispatcher.ts`). | `recorded`, 401 without the bearer, 400 on a body out of shape. |
+| `/runs/waiting` | A cloud session that waits for a person | `{issue?, branch?, type, message, session_url?}`, one of `issue` or `branch`. `type` is a key of `WAIT_KINDS` (`src/messages/index.ts`). | 200, 401, 400, or 502 when the alert fails. |
+
+A route the core does not serve goes to `hooks.route`, or is answered 404.
+
+## Routines
+
+A run label on an issue with one class label fires that class's routine, `routines.executor[class]`. The text is `#<n>`, followed by what `hooks.fireSuffix` answers. The routine is the one `targets` answers for the person who put the label. When `targets` answers null, the fire is logged as `no target` and alerted. Nothing fires.
+
+The fire is skipped, and the skip logged with its reason, when the issue is closed or assigned, carries a not-ready label or `labels.human`, has no class label or more than one, or its class has no routine.
+
+A fire closes when:
+
+- the run label is taken off;
+- a trusted author's comment opens with a stop mark (`marks.stop`, by default trellis's `<!-- trellis:stopped -->`);
+- a pull request from the issue's branch (`pullRequest.issueBranch`) is opened, when `pullRequest.closeOn.opened` is set, or gets `pullRequest.closeOn.label`;
+- the routine reports its end to `POST /runs/finish`.
+
+With `pullRequest.closeDeclared`, a merged pull request closes the issues it declares (`Closes #<n>`). Leave it off where trellis's workflow already closes them. With `sessionComment`, the fire writes the session's link on the issue.
+
+A refused fire is retried by the cron (see [The scheduled passes](#the-scheduled-passes)), with the routine of the same person.
+
+## Holds
+
+Before it fires, the core reads the issue and its comments once. When no trusted author (`trustedAssociations`: by default owner, member and collaborator) wrote the issue or an amendment of it, the run is skipped as `untrusted plan`, and nothing is written on GitHub. Otherwise it holds the run, takes the run label off, and comments why, when:
+
+- a trusted `Depends on` line names an issue of the repository that is still open: `waiting for #<n>`;
+- a trusted `Gates:` line names a gate: `hard gate: <gates>`;
+- the plan has no `Gates:` line: the first not-ready label is put on, and `plan incomplete: 1 item, no Gates line` is logged.
+
+Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding.
+
+`hooks.brake` can skip a run before the thread is read. `hooks.hold` can hold it after the core's holds, and makes its own writes.
+
+When a held issue's dependencies all close, `start` decides what happens:
+
+- `person` (the default): the core alerts that the issue is ready, and a person labels it again.
+- `label`: the core puts the run label back itself, but for a class in `labels.humanOnlyClasses` (by default `L`), which it only alerts.
+
+## The scheduled passes
+
+`scheduled(env, deps, now)` runs one cron tick. `now` is the tick's moment (the template passes `controller.scheduledTime`). The core's passes run first, in this order:
+
+1. `expireStalePending`: expires claims older than `timings.pendingAfterMinutes`, so that no hold or retry waits on a Worker that is gone.
+2. `sweepUnclosed`: alerts once for each fire with no close after `timings.unclosedAfterHours`. `hooks.onUnclosed(fire, ctx)` is asked first; when it answers true, the hook has dealt with the fire and the core sends nothing.
+3. `retryRejected`: fires each refused fire again, with the routine of the person who labelled the issue, while the issue still asks for it. After `timings.maxRetries` attempts, it gives up and alerts once.
+4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
+5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says.
+
+Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
+
+## Hooks
+
+`createDispatcher(config, {hooks, notifier})` takes the hooks, every one optional (`DispatcherHooks` in `src/dispatcher.ts`). Each hook receives the `Ctx`: the config, the env, the deps, the GitHub client (null without a token), the notifier and the messages.
+
+| Hook | When |
+|---|---|
+| `route` | A route the core does not serve. |
+| `otherEvent` | A GitHub event the core does not read. |
+| `brake` | A run label, before the thread is read: a reason skips it. |
+| `hold` | A run label, after the core's holds: a reason holds it. |
+| `fireSuffix` | The text after `#<n>` in a fire. |
+| `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
+| `deferRefused` | Whether a refused fire waits for the retry pass without an alert. |
+| `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
+| `onPullRequest` | Every pull request delivery. |
+| `onFinish` | A routine's report, after the core logged it. |
+| `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
+
+The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log. Every alert and comment text is in `src/messages/`, in `en` and `es`.
+
+## The log
+
+One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, skip or finish, and per delivery claimed. A delivery is claimed before it is decided, so a redelivery never fires twice. The outcomes the core writes, as `src/index.ts` exports them:
+
+<!-- outcomes -->
+| Constant | Value |
+|---|---|
+| `OUTCOME_PENDING` | `pending` |
+| `OUTCOME_FIRED` | `fired` |
+| `OUTCOME_REJECTED` | `rejected` |
+| `OUTCOME_RETRIED` | `retried` |
+| `OUTCOME_EXPIRED` | `expired` |
+| `OUTCOME_CLOSE_FAILED` | `close failed` |
+| `OUTCOME_UNTRUSTED` | `untrusted plan` |
+| `OUTCOME_NO_TOKEN` | `no github token` |
+| `OUTCOME_NO_TARGET` | `no target` |
+| `OUTCOME_MERGED` | `merged` |
+| `OUTCOME_UNBLOCKED` | `unblocked` |
+| `OUTCOME_UNBLOCK_FAILED` | `unblock failed` |
+| `OUTCOME_WITHDRAWN` | `withdrawn` |
+| `OUTCOME_ALERTED` | `alerted` |
+| `HOLD_WAITING` | `waiting for ` |
+| `HOLD_GATE` | `hard gate: ` |
+| `HOLD_PLAN` | `plan incomplete: ` |
+| `HOLD_NO_GATES_LINE` | `, no Gates line` |
+| `HOLD_NO_GATES` | `plan incomplete: 1 item, no Gates line` |
+<!-- /outcomes -->
+
+The `HOLD_*` values are prefixes: the rest of the outcome names the dependency or the gates. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
+
+## Testing
+
+`trellis-dispatcher/testing` exports what a consumer's suite needs: `MemoryEventStore`, `FakeGithub` (a `GithubClient` that records each call), `githubIssue`, `recordingFetch` (a `fetch` that answers from fixtures and records each request), and `signedWebhook` (a delivery signed with a secret). Pass them as `deps` to `fetch` and `scheduled`:
+
+```ts
+const dispatcher = createDispatcher(config);
+const request = await signedWebhook({secret: 'webhook-secret', event: 'issues', delivery: 'd-1', payload});
+const response = await dispatcher.fetch(request, {GITHUB_WEBHOOK_SECRET: 'webhook-secret'}, {
+  store: new MemoryEventStore(),
+  fetch: recordingFetch(),
+  now: () => new Date(),
+  github: new FakeGithub({issues: {12: {body: plan, authorAssociation: 'OWNER'}}})
+});
+```
+
+## What the core never does
+
+The core never merges. It holds no merge token. Its GitHub client has no call that merges, updates a branch, writes a variable, or talks GraphQL, so it cannot do any of those by construction. A suite drives every delivery and route through the real client and asserts that no request reached `/merge` or `/graphql`.
+
+It never starts an issue a person did not label. The only label it puts back itself is the run label of an issue it held for a dependency, and only when `start` is `label`.
+
+It writes no comment about the state of a run beyond its holds and, with `sessionComment`, the session's link.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

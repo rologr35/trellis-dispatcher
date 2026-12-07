@@ -1,5 +1,5 @@
-# The project's rungs on every pull request and on main: typecheck, lint and the tests, then the
-# secret scan over the whole history.
+# The project's rungs on every pull request and on main: typecheck, lint and the tests, the bundle of
+# the template Worker, then the secret scan over the whole history.
 name: ci
 
 on:
@@ -23,6 +23,22 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+
+  # The template bundles as a consumer's Worker would: `wrangler deploy --dry-run` needs no account.
+  # wrangler is pinned to the version the workers pool locks, run through npx: as a devDependency it
+  # asks for @cloudflare/workers-types ^5, against the ^4 the package pins.
+  template:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx --yes wrangler@4.124.0 deploy --dry-run --config template/wrangler.jsonc --outdir "$RUNNER_TEMP/template"
+        env:
+          WRANGLER_SEND_METRICS: 'false'
 
   secrets:
     runs-on: ubuntu-24.04
