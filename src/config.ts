@@ -213,6 +213,10 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
     if(typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (COUNTS.includes(key) && !Number.isInteger(value))) invalid.push(`timings.${key}`);
   }
+  // Every retry the window allows must fit in it, or a refused fire leaves the window before its last attempt, unalerted.
+  const retry = {...DEFAULTS.timings, ...timings} as Record<string, unknown>;
+  const allValid = !invalid.some(key => key.startsWith('timings'));
+  if(allValid && (retry.maxRetries as number) * (retry.cronMinutes as number) > (retry.retryWindowHours as number) * 60) invalid.push('timings.maxRetries');
   if(invalid.length > 0) return {invalid};
   const valid = given as unknown as DispatcherConfigInput;
   const closeOn = valid.pullRequest?.closeOn ?? {};

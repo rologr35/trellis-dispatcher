@@ -62,7 +62,7 @@ describe('readConfig', () => {
       trustedAssociations: ['OWNER'],
       pullRequest: {issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
       sessionComment: true,
-      timings: {maxRetries: 3, retryWindowHours: 0.5}
+      timings: {maxRetries: 3, retryWindowHours: 0.75}
     });
     expect(config.locale).toBe('es');
     expect(config.timeZone).toBe('America/New_York');
@@ -72,7 +72,7 @@ describe('readConfig', () => {
     expect(config.trustedAssociations).toEqual(['OWNER']);
     expect(config.pullRequest).toEqual({issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
     expect(config.sessionComment).toBe(true);
-    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 0.5, pendingAfterMinutes: MIN_PENDING_AGE_MINUTES});
+    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 0.75, pendingAfterMinutes: MIN_PENDING_AGE_MINUTES});
   });
 
   it('keeps a pendingAfterMinutes as given, the store holding the floor', () => {
@@ -135,6 +135,7 @@ describe('readConfig', () => {
     ['timings.maxRetries', {timings: {maxRetries: 2.5}}],
     ['timings.unclosedAfterHours', {timings: {unclosedAfterHours: Infinity}}],
     ['timings.pendingAfterMinutes', {timings: {pendingAfterMinutes: -1}}],
+    ['timings.maxRetries', {timings: {maxRetries: 49, cronMinutes: 15, retryWindowHours: 12}}],
     ['timings.pendingAfterMinutes', {timings: {pendingAfterMinutes: Number.NaN}}],
     ['sessionComments', {sessionComments: true}],
     ['labels.humanOnly', {labels: {run: 'autonomy-run', notReady: ['x'], humanOnly: []}}],

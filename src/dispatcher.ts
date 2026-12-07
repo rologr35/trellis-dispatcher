@@ -2,7 +2,7 @@ import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Targe
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
-import {GithubApi, type GithubClient, type GithubResult} from './github/api';
+import {failureOf, GithubApi, type GithubClient} from './github/api';
 import {branchIssue, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
@@ -302,7 +302,7 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
   let detail: string | undefined;
   let deferred = false;
   if(!result.ok) {
-    const refusal = `${result.status} ${result.error ?? ''}`.trim();
+    const refusal = failureOf(result);
     const resumed = await hooks.onFireRefused?.(subject, routine, result.status, ctx) ?? null;
     if(resumed !== null) {
       outcome = OUTCOME_RETRIED;
@@ -315,7 +315,9 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
       detail = withNotifyFailure(refusal, alert);
     }
   } else {
-    detail = (await sessionComment(subject, result.sessionUrl, routine, ctx)).failure;
+    const comment = await sessionComment(subject, result.sessionUrl, routine, ctx);
+    detail = comment.failure;
+    if(comment.invalidCredential) await invalidToken(ctx, ctx.deps.now());
   }
   await record(dispatch.deliveryId, {
     kind: 'fire',
@@ -545,10 +547,10 @@ async function expireStalePending(ctx: Ctx, now: Date): Promise<void> {
  */
 async function sweepUnclosed(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<void> {
   const hours = ctx.config.timings.unclosedAfterHours;
-  for(const fire of await ctx.deps.store.unclosedFires(before(now, hours * HOUR_MS))) {
+  await eachIsolated('sweepUnclosed', await ctx.deps.store.unclosedFires(before(now, hours * HOUR_MS)), async fire => {
     if(await hooks.onUnclosed?.(fire, ctx)) await ctx.deps.store.markAlerted(fire.id);
     else await alertAndMark(ctx, fire.id, ctx.messages.unclosed(fire, hours));
-  }
+  });
 }
 
 /**
@@ -560,24 +562,29 @@ async function sweepUnclosed(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promi
 async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
   const {store} = ctx.deps;
   const {maxRetries, retryWindowHours} = ctx.config.timings;
-  for(const fire of await store.rejectedFires(before(now, retryWindowHours * HOUR_MS))) {
+  await eachIsolated('retryRejected', await store.rejectedFires(before(now, retryWindowHours * HOUR_MS)), async fire => {
     const attempt = fire.retries + 1;
     const retried: RetriedFire = {issue: fire.issue, ref: fire.ref, routine: fire.routine, fireText: fire.fireText};
     if(attempt > maxRetries) {
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries}/${maxRetries}`));
-      continue;
+      return;
+    }
+    if(await withdrawn(fire.issue, ctx, now)) {
+      console.log(`retry of #${fire.issue} ${fire.routine} dropped: the issue is closed or no longer carries ${ctx.config.labels.run}`);
+      await store.markAlerted(fire.id);
+      return;
     }
     const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
-    if(!await store.claim(deliveryId)) continue;
+    if(!await store.claim(deliveryId)) return;
     const row = {issue: fire.issue, ref: fire.ref, issueClass: fire.issueClass, routine: fire.routine, actor: fire.actor};
     const target = ctx.config.targets(fire.routine, fire.actor, ctx.env);
     if(target === null) {
       await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_NO_TARGET}, ctx);
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, OUTCOME_NO_TARGET));
-      continue;
+      return;
     }
     const result = await fireRoutine(target, fire.fireText, ctx.deps.fetch);
-    const refusal = result.ok ? undefined : `${result.status} ${result.error ?? ''}`.trim();
+    const refusal = result.ok ? undefined : failureOf(result);
     const comment = result.ok ? await sessionComment(retried, result.sessionUrl, fire.routine, ctx) : {};
     await record(deliveryId, {kind: 'fire', ...row, sessionUrl: result.sessionUrl, outcome: result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED, detail: refusal ?? comment.failure, fireText: fire.fireText}, ctx);
     if(comment.invalidCredential) await invalidToken(ctx, now);
@@ -587,7 +594,24 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
     } else if(attempt >= maxRetries) {
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${attempt}/${maxRetries})`));
     }
-  }
+  });
+}
+
+/**
+ * Whether the person withdrew the mandate of a refused fire on an issue: it is closed, or the run
+ * label came off. A read that fails withdraws nothing, since the label the person put still stands
+ * as far as the core knows; one refused for the token alerts it.
+ * @param issue - The fire's issue, if it has one
+ * @param ctx - The context
+ * @param now - The tick's moment
+ * @returns Whether the retry is dropped
+ */
+async function withdrawn(issue: number | undefined, ctx: Ctx, now: Date): Promise<boolean> {
+  if(issue === undefined || !ctx.github) return false;
+  const read = await ctx.github.issue(issue);
+  if(read.ok && read.data) return !read.data.open || !read.data.labels.includes(ctx.config.labels.run);
+  if(read.invalidCredential) await invalidToken(ctx, now);
+  return false;
 }
 
 /**
@@ -604,33 +628,37 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
   }
   const {store} = ctx.deps;
   const {maxRetries, retryWindowHours} = ctx.config.timings;
-  for(const failed of await store.failedCloses(before(now, retryWindowHours * HOUR_MS))) {
+  let refused = false;
+  await eachIsolated('retryDeclaredCloses', await store.failedCloses(before(now, retryWindowHours * HOUR_MS)), async failed => {
+    if(refused) return;
     const {issue, pull} = failed;
     const attempt = failed.retries + 1;
     if(attempt > maxRetries) {
       await alertAndMark(ctx, failed.id, ctx.messages.closeFailed(issue, pull, `${failed.retries}/${maxRetries}`));
-      continue;
+      return;
     }
     const read = await github.issue(issue);
-    if(!read.ok || !read.data) {
-      if(read.invalidCredential) return invalidToken(ctx, now);
-      console.error(`retrying the close of #${issue}: issue ${failureOf(read)}`);
-      continue;
+    if(read.invalidCredential) {
+      refused = true;
+      return invalidToken(ctx, now);
     }
     const deliveryId = `${CLOSE_DELIVERY_PREFIX}${failed.id}:${attempt}`;
-    if(!await store.claim(deliveryId)) continue;
+    if(!await store.claim(deliveryId)) return;
     const row = {issue, ref: `${PULL_REF_PREFIX}${pull}`};
-    const closed = read.data.open ? await github.close(issue) : read;
+    const closed = read.ok && read.data?.open ? await github.close(issue) : read;
     if(closed.ok) {
       await store.markRetried(failed.id);
       await record(deliveryId, {kind: 'skip', ...row, outcome: REASONS.closed}, ctx);
-      continue;
+      return;
     }
-    const failure = `close ${failureOf(closed)}`;
+    const failure = `${closed === read ? 'issue' : 'close'} ${failureOf(closed)}`;
     await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_CLOSE_FAILED, detail: failure}, ctx);
-    if(closed.invalidCredential) return invalidToken(ctx, now);
+    if(closed.invalidCredential) {
+      refused = true;
+      return invalidToken(ctx, now);
+    }
     if(attempt >= maxRetries) await alertAndMark(ctx, failed.id, ctx.messages.closeFailed(issue, pull, `${failure} (${attempt}/${maxRetries})`));
-  }
+  });
 }
 
 /**
@@ -646,38 +674,46 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     return;
   }
   const {store} = ctx.deps;
-  for(const issue of await store.heldForDependency()) {
+  let refused = false;
+  await eachIsolated('labelUnblocked', await store.heldForDependency(), async issue => {
+    if(refused) return;
     const read = await readThread(github, issue);
     if(!read.ok) {
-      if(read.invalidCredential) return invalidToken(ctx, now);
+      if(read.invalidCredential) {
+        refused = true;
+        return invalidToken(ctx, now);
+      }
       console.error(`unblocking #${issue}: ${read.reason}`);
-      continue;
+      return;
     }
     const {thread} = read;
     if(!thread.issue.open) {
       await log({kind: 'skip', issue, outcome: REASONS.closed}, ctx);
-      continue;
+      return;
     }
     const verdict = dependencyVerdict(thread.issue, await openDependencies(thread, {...ctx, github}), config);
-    if(verdict.act === 'none') continue;
+    if(verdict.act === 'none') return;
     const deliveryId = `${UNBLOCK_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
-    if(!await store.claim(deliveryId)) continue;
+    if(!await store.claim(deliveryId)) return;
     const failed = (failure: string) => record(deliveryId, {kind: 'skip', ref: `${UNBLOCK_DELIVERY_PREFIX}#${issue}`, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
     if(verdict.act === 'label' && config.start === 'label') {
       const added = await github.addLabel(issue, config.labels.run);
       if(!added.ok) {
         await failed(`addLabel ${failureOf(added)}`);
-        if(added.invalidCredential) return invalidToken(ctx, now);
-        continue;
+        if(added.invalidCredential) {
+          refused = true;
+          return invalidToken(ctx, now);
+        }
+        return;
       }
       await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: `labelled ${config.labels.run}`}, ctx);
-      continue;
+      return;
     }
     const reason = verdict.act === 'human' ? verdict.reason : ctx.messages.personStarts;
     const alert = await notify(ctx, ctx.messages.unblocked({issue}, thread.issue.title, reason));
     if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
     else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
-  }
+  });
 }
 
 /**
@@ -712,6 +748,24 @@ async function alertOnce(ctx: Ctx, deliveryId: string, message: string): Promise
  */
 async function alertAndMark(ctx: Ctx, id: number, message: string): Promise<void> {
   if((await notify(ctx, message)).ok) await ctx.deps.store.markAlerted(id);
+}
+
+/**
+ * Runs a pass's work item by item, so one that throws is logged and the next still runs: a row
+ * that always throws would otherwise stop every row after it, on every tick.
+ * @param pass - The pass, for the log
+ * @param items - The items, in the order the pass lists them
+ * @param work - What the pass does with one
+ */
+async function eachIsolated<T extends number | {id: number; issue?: number;}>(pass: string, items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
+  for(const item of items) {
+    try {
+      await work(item);
+    } catch(err) {
+      const name = typeof item === 'number' ? `#${item}` : item.issue === undefined ? `row ${item.id}` : `#${item.issue}`;
+      console.error(`${pass}: ${name} failed: ${String(err)}`);
+    }
+  }
 }
 
 /**
@@ -809,15 +863,6 @@ function executorRoutines(config: DispatcherConfig): string[] {
  */
 function firstLines(lines: readonly string[]): string {
   return lines.map(line => line.trim()).filter(Boolean).slice(0, COMMENT_DETAIL_LINES).join(' ').slice(0, COMMENT_DETAIL_LENGTH);
-}
-
-/**
- * What a GitHub call that failed says: its status and its error.
- * @param result - The call's result
- * @returns The failure
- */
-function failureOf(result: GithubResult<unknown>): string {
-  return `${result.status} ${result.error ?? ''}`.trim();
 }
 
 function positiveInteger(value: unknown): boolean {

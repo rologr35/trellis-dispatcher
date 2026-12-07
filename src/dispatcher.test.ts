@@ -308,6 +308,14 @@ describe('the fire', () => {
     expect(h.fetch.requests[0].url).toBe('https://fire.example/run-m');
   });
 
+  it('alerts the token once when GitHub refuses the session comment for it', async () => {
+    const h = harness({config: {sessionComment: true}, github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, failing: {comment: 401}}});
+    expect((await h.send('issues', labeled())).status).toBe(200);
+    await h.send('issues', labeled());
+    expect(h.store.rows.find(row => row.kind === 'fire')).toMatchObject({outcome: OUTCOME_FIRED, detail: 'session comment on #7 failed: 401 comment failed'});
+    expect(h.notifier.sent).toEqual([messages(h.config).invalidToken()]);
+  });
+
   it('comments the session line only with sessionComment', async () => {
     const off = harness();
     await off.send('issues', labeled());
@@ -673,6 +681,18 @@ describe('scheduled: sweepUnclosed', () => {
     expect(h.notifier.sent).toHaveLength(2);
   });
 
+  it('goes on to the next fire when the hook throws on one', async () => {
+    const h = await started({hooks: {onUnclosed: async fire => {
+      if(fire.issue === 7) throw new Error('boom');
+      return false;
+    }}});
+    await h.store.append({kind: 'fire', issue: 8, routine: 'run-m', outcome: OUTCOME_FIRED, fireText: '#8'});
+    await h.tick(121);
+    expect(h.notifier.sent).toHaveLength(1);
+    expect(h.notifier.sent[0]).toContain('#8 run-m');
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('sweepUnclosed: #7 failed: Error: boom'));
+  });
+
   it('marks a fire onUnclosed takes, with no alert', async () => {
     const taken: number[] = [];
     const h = await started({hooks: {onUnclosed: async fire => {
@@ -750,6 +770,16 @@ describe('scheduled: retryRejected', () => {
     expect(h.notifier.sent.filter(each => each === messages(h.config).invalidToken())).toHaveLength(1);
   });
 
+  it('does not retry an issue closed or whose run label came off, and lists it no more', async () => {
+    const {h, id} = await refused();
+    await h.github.removeLabel(7, 'autonomy-run');
+    await h.tick();
+    await h.tick();
+    expect(fires(h.fetch)).toHaveLength(1);
+    expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
+    expect(h.notifier.sent).toEqual([]);
+  });
+
   it('does not fire a refused fire whose retry is in flight', async () => {
     const {h, id} = await refused();
     await h.store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
@@ -798,6 +828,15 @@ describe('scheduled: retryDeclaredCloses', () => {
     await h.tick();
     expect(h.github.calls.filter(call => call.method === 'close')).toHaveLength(1);
     expect(h.store.rows.find(row => row.id === id)?.outcome).toBe(OUTCOME_RETRIED);
+  });
+
+  it('spends an attempt on a read that fails for another reason than the token, and gives up at maxRetries', async () => {
+    const failing: NonNullable<FakeGithubData['failing']> = {close: 500};
+    const {h} = await failedClose(failing, {maxRetries: 2});
+    failing.issue = 404;
+    await h.tick();
+    await h.tick();
+    expect(h.notifier.sent).toEqual([messages(h.config).closeFailed(3, 20, 'issue 404 issue failed (2/2)')]);
   });
 
   it('alerts a close that keeps failing once at maxRetries, then lists it no more', async () => {

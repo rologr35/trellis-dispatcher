@@ -36,6 +36,15 @@ export interface GithubResult<T> {
   invalidCredential?: boolean;
 }
 
+/**
+ * What a call that failed says, its status and its error: the one wording of a failure in a row or an alert.
+ * @param result - The call's result, of GitHub or of a routine's fire
+ * @returns The failure
+ */
+export function failureOf(result: {status: number; error?: string;}): string {
+  return `${result.status} ${result.error ?? ''}`.trim();
+}
+
 /** An issue as the dispatcher reads it: what decides a label, a close, a dependency or a trust. */
 export interface GithubIssue {
   number: number;

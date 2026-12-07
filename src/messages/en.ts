@@ -29,7 +29,7 @@ export const en: Words = {
   logFailed: (outcome, error) => `the log row could not be written (${outcome}): ${error}`,
   sessionLine: (url, routine, at) => `Claude session: ${url} (${routine}, ${at})`,
   dependencyWait: (named, run, several) => `Waiting for ${named}: put ${run} back once ${several ? 'they close' : 'it closes'}`,
-  dependencyWaitByItself: (named, run, several) => `Waiting for ${named}: the dispatcher puts ${run} back once ${several ? 'they close' : 'it closes'}`,
+  dependencyWaitByItself: (named, run, several) => `Waiting for ${named}: the dispatcher puts ${run} back once ${several ? 'they close' : 'it closes'}, or alerts when a person must`,
   gateHold: run => `The dispatcher does not fire ${run}: the plan names a hard gate, which never runs alone.`,
   emptyLine: '(empty line)',
   gateHoldNext: 'A person does it in their session: every `Gates:` line of the plan and its amendments counts, so an amendment does not lift it.',

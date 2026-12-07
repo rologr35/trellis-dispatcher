@@ -32,7 +32,7 @@ export const es: Words = {
   logFailed: (outcome, error) => `no se pudo escribir el registro (${outcome}): ${error}`,
   sessionLine: (url, routine, at) => `Sesión de Claude: ${url} (${routine}, ${at})`,
   dependencyWait: (named, run, several) => `Esperando ${named}: vuelve a poner ${run} cuando ${several ? 'se cierren' : 'se cierre'}`,
-  dependencyWaitByItself: (named, run, several) => `Esperando ${named}: el dispatcher vuelve a poner ${run} cuando ${several ? 'se cierren' : 'se cierre'}`,
+  dependencyWaitByItself: (named, run, several) => `Esperando ${named}: el dispatcher vuelve a poner ${run} cuando ${several ? 'se cierren' : 'se cierre'}, o avisa si le toca a una persona`,
   gateHold: run => `El dispatcher no lanza ${run}: el plan nombra un hard gate, que nunca corre solo.`,
   emptyLine: '(línea vacía)',
   gateHoldNext: 'Lo hace una persona en su sesión: cada línea `Gates:` del plan y de sus enmiendas cuenta, así que una enmienda no la levanta.',

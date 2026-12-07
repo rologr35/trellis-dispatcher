@@ -194,10 +194,10 @@ describe('dependencyWait', () => {
   });
 
   it('says the label comes back by itself when start is label, es and en', () => {
-    expect(messages(config('es', 'UTC', 'label')).dependencyWait(['#3'])).toBe('Esperando #3: el dispatcher vuelve a poner autonomy-run cuando se cierre');
-    expect(messages(config('es', 'UTC', 'label')).dependencyWait(['#3', '#4'])).toBe('Esperando #3, #4: el dispatcher vuelve a poner autonomy-run cuando se cierren');
-    expect(messages(config('en', 'UTC', 'label')).dependencyWait(['#3'])).toBe('Waiting for #3: the dispatcher puts autonomy-run back once it closes');
-    expect(messages(config('en', 'UTC', 'label')).dependencyWait(['#3', '#4'])).toBe('Waiting for #3, #4: the dispatcher puts autonomy-run back once they close');
+    expect(messages(config('es', 'UTC', 'label')).dependencyWait(['#3'])).toBe('Esperando #3: el dispatcher vuelve a poner autonomy-run cuando se cierre, o avisa si le toca a una persona');
+    expect(messages(config('es', 'UTC', 'label')).dependencyWait(['#3', '#4'])).toBe('Esperando #3, #4: el dispatcher vuelve a poner autonomy-run cuando se cierren, o avisa si le toca a una persona');
+    expect(messages(config('en', 'UTC', 'label')).dependencyWait(['#3'])).toBe('Waiting for #3: the dispatcher puts autonomy-run back once it closes, or alerts when a person must');
+    expect(messages(config('en', 'UTC', 'label')).dependencyWait(['#3', '#4'])).toBe('Waiting for #3, #4: the dispatcher puts autonomy-run back once they close, or alerts when a person must');
   });
 });
 
