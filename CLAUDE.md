@@ -115,7 +115,7 @@ The project's instruction files and when each one loads. `trellis sync` writes t
 <!-- trellis:commands -->
 - `trellis check` runs, in order: `typecheck`, `lint`, `test`.
 - `install`: `npm ci`. Installs the dependencies of the lockfile.
-- `typecheck`: `npm run typecheck`. tsc over the sources and the tests, strict, without emitting.
+- `typecheck`: `npm run typecheck`. tsc over the sources and the tests, strict, without emitting. Then the sources and the template again against @cloudflare/workers-types 5 (tsconfig.v5.json).
 - `lint`: `npm run lint`. ESLint over the sources and the tests.
 - `test`: `npm test`. Every vitest suite.
 - `secrets`: `gitleaks protect --staged --redact`. The secret scan of the staged change, and of the history in CI.

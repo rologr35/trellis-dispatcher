@@ -129,7 +129,7 @@ export class GithubApi {
   /**
    * The client of one token on one repository.
    * @param token - The fine-grained token
-   * @param fetchImpl - The fetch to use
+   * @param fetchImpl - The fetch to use, called with no `this`
    * @param options - The repository and the user agent
    */
   constructor(token: string, fetchImpl: typeof fetch, options: GithubApiOptions) {
@@ -245,9 +245,11 @@ export class GithubApi {
    * @returns The result
    */
   async #call<T>(path: string, options: {method?: string; body?: unknown;}, read: (payload: unknown) => T): Promise<GithubResult<T>> {
+    // Called with no `this`: a Worker's global fetch throws "Illegal invocation" as a method of the client.
+    const fetchImpl = this.#fetch;
     let response: Response;
     try {
-      response = await this.#fetch(`${API}${path}`, {
+      response = await fetchImpl(`${API}${path}`, {
         method: options.method ?? 'GET',
         headers: {
           Authorization: `Bearer ${this.#token}`,

@@ -1,10 +1,11 @@
 {
   "name": "trellis-dispatcher",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The dispatcher of trellis: fires a routine when an issue is labelled, logs it, and closes the fire from what GitHub says.",
   "license": "MIT",
   "type": "module",
   "exports": {
+    ".": "./src/index.ts",
     "./fire": "./src/fire.ts",
     "./signature": "./src/signature.ts",
     "./time": "./src/time.ts",
@@ -22,16 +23,17 @@
     "./testing": "./src/testing/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint src eslint.config.mjs vitest.config.ts",
+    "typecheck": "tsc --noEmit && node -e \"const found = JSON.parse(require('fs').readFileSync('node_modules/@cloudflare/workers-types-v5/package.json', 'utf8')).version; if(!found.startsWith('5.')) { console.error('expected @cloudflare/workers-types-v5 at major 5, found ' + found); process.exit(1); }\" && tsc --noEmit -p tsconfig.v5.json",
+    "lint": "eslint src template eslint.config.mjs vitest.config.ts",
     "test": "vitest run"
   },
   "peerDependencies": {
-    "@cloudflare/workers-types": "^4"
+    "@cloudflare/workers-types": "^4 || ^5"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",
     "@cloudflare/workers-types": "^4.20260702.1",
+    "@cloudflare/workers-types-v5": "npm:@cloudflare/workers-types@^5.20261203.1",
     "@eslint/js": "^9.39.5",
     "eslint": "^9.39.5",
     "typescript": "^5.9.3",

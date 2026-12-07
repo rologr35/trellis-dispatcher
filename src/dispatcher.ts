@@ -31,6 +31,10 @@ export type DispatcherEnv = Record<string, unknown> & {
 /** What the dispatcher works with, injected so a suite fakes it. */
 export interface Deps {
   store: EventStore;
+  /**
+   * In a Worker, `fetch.bind(globalThis)`: a hook that calls `ctx.deps.fetch(…)` calls it as a method
+   * of the deps, and an unbound global `fetch` then throws "Illegal invocation". The core calls it with no `this`.
+   */
   fetch: typeof fetch;
   now: () => Date;
   /** The GitHub client; by default a real one on `fetch`, from `GITHUB_TOKEN`. */

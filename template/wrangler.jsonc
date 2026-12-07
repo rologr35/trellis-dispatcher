@@ -1,0 +1,30 @@
+// The smallest Worker that wires the dispatcher. Copy it, set the vars and the database id, put the
+// secrets (README, "Secrets"), and deploy. It holds no account id and no secret.
+{
+  "name": "trellis-dispatcher",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-01",
+  // Every 15 minutes: keep it equal to `timings.cronMinutes` (15 by default), which readConfig cannot see.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "trellis-dispatcher",
+      // The id `npx wrangler d1 create trellis-dispatcher` prints.
+      "database_id": "<the id of wrangler d1 create>",
+      // The core's migrations, copied from node_modules/trellis-dispatcher/migrations, beside the project's own.
+      "migrations_dir": "migrations"
+    }
+  ],
+  // The configuration that changes from one repository to another; the rest is in src/index.ts.
+  "vars": {
+    "REPOSITORY_OWNER": "owner",
+    "REPOSITORY_NAME": "repo",
+    "RUN_LABEL": "autonomy-run",
+    "NOT_READY_LABEL": "not-ready",
+    "LOCALE": "en",
+    "TIME_ZONE": "UTC"
+  }
+}
