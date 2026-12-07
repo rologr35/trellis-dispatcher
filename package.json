@@ -15,6 +15,10 @@
     "./dependencies": "./src/dependencies.ts",
     "./reference": "./src/reference.ts",
     "./events": "./src/events.ts",
+    "./notifier": "./src/notifier.ts",
+    "./messages": "./src/messages/index.ts",
+    "./holds": "./src/holds.ts",
+    "./dispatcher": "./src/dispatcher.ts",
     "./testing": "./src/testing/index.ts"
   },
   "scripts": {

@@ -1,4 +1,5 @@
 import {type DispatcherConfig, isTrusted} from './config';
+import {HOLD_WAITING} from './events';
 import type {GithubIssue} from './github/api';
 import {issueReferences} from './reference';
 import {vocabulary} from './vocabulary';
@@ -24,17 +25,42 @@ export interface Dependencies {
   external: string[];
 }
 
+/**
+ * The reasons a run label is not acted on, which the verdict here and the dispatcher's decision on
+ * a label both write: one spelling of each, since the log is read by them.
+ */
+export const REASONS = {
+  closed: 'closed',
+  assigned: 'assigned',
+  noClass: 'no class label',
+  manyClasses: 'more than one class label',
+  human: (label: string) => `label ${label} runs in a session, never alone`,
+  carries: (label: string) => `carries ${label}`
+} as const;
+
+/**
+ * The first not-ready label an issue carries: the one reading of `labels.notReady`.
+ * @param labels - The labels the issue carries
+ * @param config - The labels of the configuration
+ * @returns The label, or undefined when it carries none
+ */
+export function notReadyLabel(labels: readonly string[], config: Pick<DispatcherConfig, 'labels'>): string | undefined {
+  return config.labels.notReady.find(label => labels.includes(label));
+}
+
 /** What the dispatcher does with an issue whose dependencies it just evaluated. */
 export type DependencyVerdict = {act: 'label';} | {act: 'human'; reason: string;} | {act: 'none'; reason: string;};
 
 /**
- * The line of a word, however the text wrote its label: bulleted, in bold, any case.
- * @param word - The word of the locale, `Depends on` or `Depende de`
- * @returns The pattern, global and multiline
+ * The line of a word, however the text wrote its label: bulleted, in bold (`**Gates**:` or
+ * `**Gates:**`), any case. The one
+ * reading of a labelled line of a plan: `Depends on:` here, `Gates:` in the holds.
+ * @param word - The word of the locale, `Depends on`, `Depende de` or `Gates`
+ * @returns The pattern, global and multiline, whose first group is what follows the colon
  */
-function dependsLine(word: string): RegExp {
+export function labelledLine(word: string): RegExp {
   const escaped = word.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll(' ', '[ \\t]+');
-  return new RegExp(`^[ \\t]*(?:[-*+][ \\t]*)?(?:\\*\\*)?${escaped}(?:\\*\\*)?[ \\t]*:(.*)$`, 'gim');
+  return new RegExp(`^[ \\t]*(?:[-*+][ \\t]*)?(?:\\*\\*)?${escaped}(?:\\*\\*)?[ \\t]*:(?:\\*\\*)?(.*)$`, 'gim');
 }
 
 /**
@@ -45,7 +71,7 @@ function dependsLine(word: string): RegExp {
  * @returns What it names, or null when it carries no line
  */
 export function parseDependencies(text: string, config: Pick<DispatcherConfig, 'locale' | 'repository'>): Dependencies | null {
-  const last = [...text.matchAll(dependsLine(vocabulary(config.locale).dependsOn))].at(-1);
+  const last = [...text.matchAll(labelledLine(vocabulary(config.locale).dependsOn))].at(-1);
   if(!last) return null;
   const found: Dependencies = {issues: [], external: []};
   for(const reference of issueReferences(last[1], config.repository)) {
@@ -90,19 +116,19 @@ export function dependenciesOf(issue: Authored, comments: readonly Authored[], c
  * @returns The verdict
  */
 export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (number | string)[], config: Pick<DispatcherConfig, 'labels'>): DependencyVerdict {
-  const {run, human, classes, humanOnlyClasses, notReady} = config.labels;
+  const {run, human, classes, humanOnlyClasses} = config.labels;
   if(stillOpen.length > 0) {
-    return {act: 'none', reason: `waiting for ${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
+    return {act: 'none', reason: `${HOLD_WAITING}${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
   }
-  if(!issue.open) return {act: 'none', reason: 'closed'};
+  if(!issue.open) return {act: 'none', reason: REASONS.closed};
   if(issue.pull) return {act: 'none', reason: 'a pull request'};
-  if(issue.assigned) return {act: 'none', reason: 'assigned'};
+  if(issue.assigned) return {act: 'none', reason: REASONS.assigned};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
-  const held = notReady.find(label => issue.labels.includes(label));
-  if(held) return {act: 'none', reason: `carries ${held}`};
+  const held = notReadyLabel(issue.labels, config);
+  if(held) return {act: 'none', reason: REASONS.carries(held)};
   const carried = issue.labels.filter(label => classes.includes(label));
-  if(carried.length !== 1) return {act: 'human', reason: carried.length === 0 ? 'no class label' : 'more than one class label'};
+  if(carried.length !== 1) return {act: 'human', reason: carried.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   if(humanOnlyClasses.includes(carried[0])) return {act: 'human', reason: `class ${carried[0]} takes ${run} only from a person`};
-  if(issue.labels.includes(human)) return {act: 'human', reason: `label ${human} runs in a session, never alone`};
+  if(issue.labels.includes(human)) return {act: 'human', reason: REASONS.human(human)};
   return {act: 'label'};
 }

@@ -42,6 +42,12 @@ export const HOLD_PLAN = 'plan incomplete: ';
 /** What follows `HOLD_PLAN` for a plan with no `Gates:` line. */
 export const HOLD_NO_GATES_LINE = ', no Gates line';
 
+/**
+ * The outcome of a skip whose plan has no `Gates:` line, the one thing the core reads a plan to
+ * owe: the row a consumer's log already holds for it, the count of what is owed before the suffix.
+ */
+export const HOLD_NO_GATES = `${HOLD_PLAN}1 item${HOLD_NO_GATES_LINE}`;
+
 /** What a row records. */
 export type EventKind = 'fire' | 'skip' | 'finish';
 

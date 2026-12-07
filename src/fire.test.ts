@@ -43,6 +43,13 @@ describe('fireRoutine', () => {
     }
   });
 
+  it('leaves out a session URL that is not a cloud session', async () => {
+    for(const url of ['https://evil.example/x', 'https://claude.ai/other/x', 'https://claude.ai/code/a b']) {
+      const fetchImpl = vi.fn(async () => new Response(JSON.stringify({claude_code_session_url: url}), {status: 200}));
+      expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});
+    }
+  });
+
   it('leaves out a session URL that is not a string', async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({claude_code_session_url: 42}), {status: 200}));
     expect(await fireRoutine(target, '#12', fetchImpl as unknown as typeof fetch)).toEqual({ok: true, status: 200, sessionUrl: undefined});

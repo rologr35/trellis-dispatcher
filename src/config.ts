@@ -87,6 +87,23 @@ export interface DispatcherConfigInput {
   timings?: Partial<DispatcherConfig['timings']>;
 }
 
+/**
+ * The longest a routine's name or a ref may be: what `readConfig` accepts and `POST /runs/finish`
+ * takes back. A routine a consumer fires on its own, outside `routines.executor`, never passes
+ * through `readConfig`: it keeps to this length, or its run cannot report its end.
+ */
+export const NAME_LENGTH = 100;
+
+/**
+ * A routine's name as the core takes it: not blank, and at most `NAME_LENGTH` long. The one reading
+ * `readConfig` and `POST /runs/finish` share.
+ * @param value - The name given
+ * @returns Whether it is one
+ */
+export function isRoutineName(value: unknown): value is string {
+  return nonEmpty(value) && value.length <= NAME_LENGTH;
+}
+
 /** trellis's own stop mark, the first line of the comment `trellis issue stop` writes. */
 export const TRELLIS_STOP_MARK = '<!-- trellis:stopped -->';
 
@@ -159,7 +176,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   if(labels.human !== undefined && !nonEmpty(labels.human)) invalid.push('labels.human');
   const routines = isObject(given.routines) ? given.routines : {};
   const executor = routines.executor;
-  if(!isObject(executor) || Object.keys(executor).length === 0 || !Object.values(executor).every(nonEmpty)) invalid.push('routines.executor');
+  if(!isObject(executor) || Object.keys(executor).length === 0 || !Object.values(executor).every(isRoutineName)) invalid.push('routines.executor');
   if(typeof given.targets !== 'function') invalid.push('targets');
   if(given.locale !== undefined && !LOCALES.includes(given.locale as string)) invalid.push('locale');
   if(given.timeZone !== undefined && !validTimeZone(given.timeZone)) invalid.push('timeZone');
@@ -240,6 +257,27 @@ export function trellisPreset(values: TrellisValues): {locale: string; labels: {
     pullRequest: {issueBranch: values['git.issueBranch'] || TRELLIS_ISSUE_BRANCH}
   };
 }
+
+/**
+ * The targets a Worker's secrets name: `FIRE_URL_<ROUTINE>__<LOGIN>` with
+ * `FIRE_TOKEN_<ROUTINE>__<LOGIN>`, so each person registers their own routines and the routine of
+ * whoever put the label fires, then `FIRE_URL_<ROUTINE>` with `FIRE_TOKEN_<ROUTINE>`. Each name
+ * upper-cased, any character outside `A-Z0-9` an underscore. A level counts only with both set.
+ * @param routine - The routine
+ * @param actor - The login whose routine fires, if known
+ * @param env - The Worker's bindings and secrets
+ * @returns The target, or null when no level names both
+ */
+export const envTargets: Targets = (routine, actor, env) => {
+  const name = (value: string) => value.toUpperCase().replaceAll(/[^A-Z0-9]/g, '_');
+  const suffixes = actor ? [`${name(routine)}__${name(actor)}`, name(routine)] : [name(routine)];
+  for(const suffix of suffixes) {
+    const url = env[`FIRE_URL_${suffix}`];
+    const token = env[`FIRE_TOKEN_${suffix}`];
+    if(nonEmpty(url) && nonEmpty(token)) return {url, token};
+  }
+  return null;
+};
 
 /**
  * Whether a text's author is one whose plan, stop mark or dependency line counts.

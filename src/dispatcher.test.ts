@@ -1,0 +1,646 @@
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks} from './dispatcher';
+import {HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED} from './events';
+import {OUTCOME_UNTRUSTED} from './holds';
+import {messages} from './messages';
+import type {Notifier} from './notifier';
+import {FakeGithub, type FakeGithubData, MemoryEventStore, recordingFetch, type FetchFixture, signedWebhook} from './testing';
+
+const SECRET = 'webhook-secret';
+const FINISH = 'finish-secret';
+const ENV = {GITHUB_WEBHOOK_SECRET: SECRET, GITHUB_TOKEN: 'gh-token', FINISH_SECRET: FINISH};
+const PLAN = 'The plan.\n\nGates: none.';
+const SESSION = 'https://claude.ai/code/s1';
+
+const INPUT: DispatcherConfigInput = {
+  repository: {owner: 'owner', name: 'repo'},
+  labels: {run: 'autonomy-run', notReady: ['not-ready']},
+  routines: {executor: {S: 'run-s', M: 'run-m', L: 'run-m', X: 'run-none'}},
+  targets: (routine, actor) => (routine === 'run-none' ? null : {url: `https://fire.example/${routine}${actor ? `/${actor}` : ''}`, token: 't'})
+};
+
+function configOf(input: Partial<DispatcherConfigInput> = {}): DispatcherConfig {
+  const read = readConfig({...INPUT, ...input});
+  if(!('config' in read)) throw new Error(read.invalid.join(', '));
+  return read.config;
+}
+
+/** A notifier that keeps what it sends, and answers what `result` says. */
+function recordingNotifier(): Notifier & {sent: string[]; result: {ok: boolean; error?: string;};} {
+  const notifier = {
+    sent: [] as string[],
+    result: {ok: true} as {ok: boolean; error?: string;},
+    send: async (message: string) => {
+      notifier.sent.push(message);
+      return notifier.result;
+    }
+  };
+  return notifier;
+}
+
+/** The fire endpoints: every routine accepts with a session, unless `status` says otherwise. */
+function fireFixtures(status = 200): FetchFixture[] {
+  return [{method: 'POST', path: /^\/run-/, status, body: status === 200 ? {claude_code_session_url: SESSION} : {error: 'busy'}}];
+}
+
+interface Harness {
+  store: MemoryEventStore;
+  github: FakeGithub;
+  fetch: ReturnType<typeof recordingFetch>;
+  notifier: ReturnType<typeof recordingNotifier>;
+  config: DispatcherConfig;
+  deps: Deps;
+  send(event: string, payload: unknown, delivery?: string): Promise<Response>;
+  post(path: string, body: unknown, secret?: string, method?: string): Promise<Response>;
+}
+
+let deliveries = 0;
+
+function harness(options: {config?: Partial<DispatcherConfigInput>; github?: FakeGithubData; fires?: FetchFixture[]; hooks?: DispatcherHooks; env?: Record<string, unknown>; noGithub?: boolean;} = {}): Harness {
+  const store = new MemoryEventStore();
+  const github = new FakeGithub({issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, ...options.github});
+  const fetch = recordingFetch(options.fires ?? fireFixtures());
+  const notifier = recordingNotifier();
+  const config = configOf(options.config);
+  const deps: Deps = {store, fetch, now: () => new Date('2026-12-07T10:00:00Z'), ...options.noGithub ? {} : {github}};
+  const dispatcher = createDispatcher(config, {hooks: options.hooks, notifier});
+  const env = options.env ?? ENV;
+  return {
+    store, github, fetch, notifier, config, deps,
+    send: async (event, payload, delivery = `d-${++deliveries}`) => dispatcher.fetch(await signedWebhook({secret: SECRET, event, delivery, payload}), env, deps),
+    post: async (path, body, secret = FINISH, method = 'POST') => dispatcher.fetch(new Request(`https://dispatcher.example${path}`, {
+      method,
+      headers: {Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json'},
+      ...method === 'GET' ? {} : {body: typeof body === 'string' ? body : JSON.stringify(body)}
+    }), env, deps)
+  };
+}
+
+/** An `issues` delivery that changed a label on issue 7. */
+function labeled(fields: {action?: string; label?: string; labels?: string[]; sender?: string; state?: string; assignees?: unknown[]; issue?: number;} = {}): unknown {
+  const labels = fields.labels ?? ['autonomy-run', 'M'];
+  return {
+    action: fields.action ?? 'labeled',
+    label: {name: fields.label ?? 'autonomy-run'},
+    sender: {login: fields.sender ?? 'alice'},
+    issue: {number: fields.issue ?? 7, state: fields.state ?? 'open', assignees: fields.assignees ?? [], labels: labels.map(name => ({name})), user: {login: 'alice'}, author_association: 'OWNER'}
+  };
+}
+
+function comment(body: string, association = 'MEMBER', issue = 7): unknown {
+  return {action: 'created', sender: {login: 'alice'}, issue: {number: issue, labels: [{name: 'autonomy-run'}]}, comment: {body, user: {login: 'alice'}, author_association: association}};
+}
+
+function pull(fields: {action: string; label?: string; branch?: string; merged?: boolean; body?: string;}): unknown {
+  return {
+    action: fields.action,
+    sender: {login: 'alice'},
+    ...fields.label ? {label: {name: fields.label}} : {},
+    pull_request: {number: 20, merged: fields.merged ?? false, body: fields.body ?? '', head: {ref: fields.branch ?? '7-thing'}, base: {ref: 'main'}}
+  };
+}
+
+/** The last row written. */
+function lastRow(store: MemoryEventStore) {
+  return store.rows.at(-1);
+}
+
+/** Fires the run label on issue 7 and answers the harness, its started fire logged. */
+async function started(options: Parameters<typeof harness>[0] = {}): Promise<Harness> {
+  const h = harness(options);
+  expect((await h.send('issues', labeled())).status).toBe(200);
+  expect(lastRow(h.store)?.outcome).toBe(OUTCOME_FIRED);
+  return h;
+}
+
+let errors: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('routes', () => {
+  it('refuses a bad signature with 401', async () => {
+    const h = harness();
+    const request = await signedWebhook({secret: 'other', event: 'issues', delivery: 'd', payload: labeled()});
+    expect((await createDispatcher(h.config).fetch(request, ENV, h.deps)).status).toBe(401);
+    expect((await createDispatcher(h.config).fetch(await signedWebhook({secret: SECRET, event: 'issues', delivery: 'd', payload: {}}), {...ENV, GITHUB_WEBHOOK_SECRET: ''}, h.deps)).status).toBe(401);
+  });
+
+  it('answers pong to a ping', async () => {
+    expect(await (await harness().send('ping', {zen: 'x'})).text()).toBe('pong');
+  });
+
+  it('refuses a delivery with no id, and a body that is not JSON, with 400', async () => {
+    const h = harness();
+    const dispatcher = createDispatcher(h.config);
+    const request = await signedWebhook({secret: SECRET, event: 'issues', delivery: 'd', payload: labeled()});
+    request.headers.delete('X-GitHub-Delivery');
+    expect((await dispatcher.fetch(request, ENV, h.deps)).status).toBe(400);
+    const body = 'not json';
+    const {hmacHex} = await import('./signature');
+    const bad = new Request('https://dispatcher.example/github', {method: 'POST', body, headers: {'X-GitHub-Event': 'issues', 'X-GitHub-Delivery': 'd', 'X-Hub-Signature-256': `sha256=${await hmacHex(SECRET, body)}`}});
+    expect((await dispatcher.fetch(bad, ENV, h.deps)).status).toBe(400);
+  });
+
+  it('answers 405 to another method on a core path', async () => {
+    const h = harness();
+    for(const path of ['/github', '/runs/finish', '/runs/waiting']) expect((await h.post(path, null, FINISH, 'GET')).status).toBe(405);
+  });
+
+  it('hands an unknown path to the route hook, then answers 404', async () => {
+    const route = vi.fn(async (_request: Request, url: URL) => (url.pathname === '/mine' ? new Response('mine') : null));
+    const h = harness({hooks: {route}});
+    expect(await (await h.post('/mine', {})).text()).toBe('mine');
+    expect((await h.post('/other', {})).status).toBe(404);
+  });
+
+  it('never lets the route hook shadow a core route', async () => {
+    const route = vi.fn(async () => new Response('shadow'));
+    const h = harness({hooks: {route}});
+    expect(await (await h.send('ping', {})).text()).toBe('pong');
+    expect(route).not.toHaveBeenCalled();
+  });
+
+  it('hands another event to otherEvent, and answers 204 without it', async () => {
+    const otherEvent = vi.fn(async (event: string) => new Response(event));
+    expect(await (await harness({hooks: {otherEvent}}).send('workflow_job', {a: 1})).text()).toBe('workflow_job');
+    expect(otherEvent).toHaveBeenCalledWith('workflow_job', {a: 1}, expect.objectContaining({config: expect.anything()}));
+    expect((await harness().send('workflow_job', {a: 1})).status).toBe(204);
+  });
+});
+
+describe('the claim', () => {
+  it('answers a redelivery as a duplicate and fires nothing', async () => {
+    const h = harness();
+    await h.send('issues', labeled(), 'same');
+    const again = await h.send('issues', labeled(), 'same');
+    expect(await again.text()).toBe('duplicate delivery');
+    expect(h.fetch.requests.filter(each => each.url.startsWith('https://fire.example'))).toHaveLength(1);
+  });
+
+  it('does not reclaim the redelivery of a refused fire', async () => {
+    const h = harness({fires: fireFixtures(503)});
+    expect((await h.send('issues', labeled(), 'same')).status).toBe(502);
+    expect(await (await h.send('issues', labeled(), 'same')).text()).toBe('duplicate delivery');
+    expect(h.fetch.requests).toHaveLength(1);
+    expect(lastRow(h.store)?.outcome).toBe(OUTCOME_REJECTED);
+  });
+
+  it('claims no label other than the run label', async () => {
+    const h = harness();
+    expect((await h.send('issues', labeled({label: 'bug'}))).status).toBe(204);
+    expect(h.store.rows).toEqual([]);
+  });
+});
+
+describe('the decision on a run label', () => {
+  it.each<[string, Parameters<typeof labeled>[0], string]>([
+    ['closed', {state: 'closed'}, 'closed'],
+    ['assigned', {assignees: [{login: 'bob'}]}, 'assigned'],
+    ['no class', {labels: ['autonomy-run']}, 'no class label'],
+    ['two classes', {labels: ['autonomy-run', 'S', 'M']}, 'more than one class label'],
+    ['the human label', {labels: ['autonomy-run', 'M', 'human']}, 'label human runs in a session, never alone'],
+    ['a not-ready label', {labels: ['autonomy-run', 'M', 'not-ready']}, 'carries not-ready']
+  ])('skips %s', async (_name, fields, outcome) => {
+    const h = harness();
+    const response = await h.send('issues', labeled(fields));
+    expect(await response.text()).toBe(`skipped: ${outcome}`);
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: 7, outcome});
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('skips a class with no executor routine', async () => {
+    const h = harness({config: {labels: {run: 'autonomy-run', notReady: ['not-ready'], classes: ['S', 'M', 'Q']}}});
+    await h.send('issues', labeled({labels: ['autonomy-run', 'Q']}));
+    expect(lastRow(h.store)).toMatchObject({outcome: 'no executor routine for class Q', class: 'Q'});
+  });
+
+  it('skips what the brake answers', async () => {
+    const h = harness({hooks: {brake: async () => 'braked'}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', outcome: 'braked'});
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('skips and alerts with no GitHub token', async () => {
+    const h = harness({noGithub: true, env: {...ENV, GITHUB_TOKEN: ''}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: 7, outcome: 'no github token'});
+    expect(h.notifier.sent).toEqual([messages(h.config).notRead({issue: 7}, 'no github token')]);
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('skips and alerts a thread it cannot read', async () => {
+    const h = harness({github: {failing: {comments: 502}}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: 'thread unreadable: 502'});
+    expect(h.notifier.sent).toEqual([messages(h.config).notRead({issue: 7}, 'thread unreadable: 502')]);
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('skips an untrusted plan', async () => {
+    const h = harness({github: {issues: {7: {body: PLAN, authorAssociation: 'NONE'}}}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_UNTRUSTED});
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it.each<[string, string, string]>([
+    ['a dependency', `Depends on: #3\n\n${PLAN}`, `${HOLD_WAITING}#3`],
+    ['a gate', 'Gates: money', `${HOLD_GATE}money`],
+    ['no Gates line', 'The plan.', HOLD_NO_GATES]
+  ])('holds %s and fires nothing', async (_name, body, outcome) => {
+    const h = harness({github: {issues: {7: {body, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}, 3: {open: true}}}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: 7, outcome});
+    expect(h.github.calls.map(call => call.method)).toContain('removeLabel');
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('skips what the hold hook answers, given the thread', async () => {
+    const hold = vi.fn(async () => 'held by hook');
+    const h = harness({hooks: {hold}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: 'held by hook'});
+    expect(hold).toHaveBeenCalledWith(expect.objectContaining({issue: expect.objectContaining({number: 7, body: PLAN})}), expect.anything());
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it('logs and alerts a routine with no target, never fired', async () => {
+    const h = harness({github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'X']}}}, config: {labels: {run: 'autonomy-run', notReady: ['not-ready'], classes: ['S', 'M', 'L', 'X']}}});
+    await h.send('issues', labeled({labels: ['autonomy-run', 'X']}));
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', outcome: 'no target', routine: 'run-none'});
+    expect(h.notifier.sent).toEqual([messages(h.config).noTarget({issue: 7}, 'run-none')]);
+    expect(h.fetch.requests).toEqual([]);
+  });
+});
+
+describe('the fire', () => {
+  it('sends #n with the suffix, and logs it with its actor, text and session', async () => {
+    const h = harness({hooks: {fireSuffix: async () => ' continuous'}});
+    const response = await h.send('issues', labeled({sender: 'bob'}), 'fire-1');
+    expect(await response.text()).toBe('fired run-m');
+    expect(h.fetch.requests).toEqual([{url: 'https://fire.example/run-m/bob', method: 'POST', body: JSON.stringify({text: '#7 continuous'})}]);
+    expect(lastRow(h.store)).toMatchObject({delivery_id: 'fire-1', kind: 'fire', issue: 7, class: 'M', routine: 'run-m', session_url: SESSION, outcome: OUTCOME_FIRED, fire_text: '#7 continuous', actor: 'bob'});
+  });
+
+  it('logs no actor for an empty login', async () => {
+    const h = harness();
+    await h.send('issues', labeled({sender: ''}));
+    expect(lastRow(h.store)?.actor).toBeNull();
+    expect(h.fetch.requests[0].url).toBe('https://fire.example/run-m');
+  });
+
+  it('comments the session line only with sessionComment', async () => {
+    const off = harness();
+    await off.send('issues', labeled());
+    expect(off.github.calls.filter(call => call.method === 'comment')).toEqual([]);
+    const on = harness({config: {sessionComment: true}});
+    await on.send('issues', labeled());
+    expect(on.github.calls.filter(call => call.method === 'comment')).toEqual([{method: 'comment', args: [7, messages(on.config).sessionLine(SESSION, 'run-m', on.deps.now())]}]);
+  });
+
+  it('writes a failed session comment into the detail', async () => {
+    const h = harness({config: {sessionComment: true}, github: {failing: {comment: 500}}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_FIRED, detail: 'session comment on #7 failed: 500 comment failed'});
+  });
+});
+
+describe('the session URL of a fire', () => {
+  it('is kept only when it is a cloud session', async () => {
+    const h = harness({fires: [{method: 'POST', path: /^\/run-/, body: {claude_code_session_url: 'https://evil.example/x'}}], config: {sessionComment: true}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_FIRED, session_url: null});
+    expect(h.github.calls.filter(call => call.method === 'comment')).toEqual([]);
+  });
+});
+
+describe('a refused fire', () => {
+  it('is rejected, alerted, answered 502 and listed for the retry', async () => {
+    const h = harness({fires: fireFixtures(503)});
+    expect((await h.send('issues', labeled({sender: 'bob'}))).status).toBe(502);
+    expect(lastRow(h.store)).toMatchObject({kind: 'fire', outcome: OUTCOME_REJECTED, detail: '503 {"error":"busy"}', actor: 'bob'});
+    expect(h.notifier.sent).toEqual([messages(h.config).rejected({issue: 7}, 'run-m', '503 {"error":"busy"}', {minutes: 15, max: 8})]);
+    expect(await h.store.rejectedFires(new Date(0))).toEqual([expect.objectContaining({issue: 7, routine: 'run-m', fireText: '#7', actor: 'bob'})]);
+  });
+
+  it('is retried, not alerted, when onFireRefused answers', async () => {
+    const onFireRefused = vi.fn(async () => 'resumed later');
+    const h = harness({fires: fireFixtures(429), hooks: {onFireRefused}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_RETRIED, detail: '429 {"error":"busy"} | resumed later'});
+    expect(onFireRefused).toHaveBeenCalledWith({issue: 7}, 'run-m', 429, expect.anything());
+    expect(h.notifier.sent).toEqual([]);
+  });
+
+  it('is deferred, not alerted, and answered 200 when deferRefused says so', async () => {
+    const h = harness({fires: fireFixtures(429), hooks: {deferRefused: async status => status === 429}});
+    const response = await h.send('issues', labeled());
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('deferred run-m');
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_REJECTED});
+    expect(h.notifier.sent).toEqual([]);
+  });
+});
+
+describe('closing a fire', () => {
+  it('closes the open fire when the run label comes off, as withdrawn', async () => {
+    const h = await started();
+    const response = await h.send('issues', labeled({action: 'unlabeled', labels: ['M']}));
+    expect(await response.text()).toBe('closed run-m');
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', issue: 7, routine: 'run-m', outcome: 'stopped', detail: messages(h.config).withdrawn, session_url: SESSION});
+    expect(h.notifier.sent.at(-1)).toBe(messages(h.config).finish({issue: 7, routine: 'run-m', outcome: 'stopped', detail: messages(h.config).withdrawn, sessionUrl: SESSION}));
+  });
+
+  it('closes on trellis stop mark from a trusted author, with the next lines as detail', async () => {
+    const h = await started();
+    await h.send('issue_comment', comment('<!-- trellis:stopped -->\n**Done**: half\n\nnext\nnot this'));
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', outcome: 'stopped', detail: '**Done**: half next'});
+  });
+
+  it('ignores a stop mark by an outsider', async () => {
+    const h = await started();
+    expect((await h.send('issue_comment', comment('<!-- trellis:stopped -->\nstop', 'NONE'))).status).toBe(204);
+    expect(lastRow(h.store)?.kind).toBe('fire');
+  });
+
+  it('closes on pull_request opened from an issue branch only with closeOn.opened', async () => {
+    const off = await started();
+    expect((await off.send('pull_request', pull({action: 'opened'}))).status).toBe(204);
+    expect(lastRow(off.store)?.kind).toBe('fire');
+    const on = await started({config: {pullRequest: {closeOn: {opened: true}}}});
+    await on.send('pull_request', pull({action: 'opened'}));
+    expect(lastRow(on.store)).toMatchObject({kind: 'finish', issue: 7, outcome: 'pr', detail: 'PR #20'});
+  });
+
+  it('closes on closeOn.label from an issue branch, and on no other label', async () => {
+    const h = await started({config: {pullRequest: {closeOn: {label: 'ready'}}}});
+    expect((await h.send('pull_request', pull({action: 'labeled', label: 'bug'}))).status).toBe(204);
+    expect((await h.send('pull_request', pull({action: 'labeled', label: 'ready', branch: 'feature'}))).status).toBe(204);
+    expect(lastRow(h.store)?.kind).toBe('fire');
+    await h.send('pull_request', pull({action: 'labeled', label: 'ready'}));
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', outcome: 'pr', detail: 'PR #20'});
+  });
+
+  it('writes no row when no fire is open', async () => {
+    const h = harness();
+    expect((await h.send('issues', labeled({action: 'unlabeled', labels: ['M']}))).status).toBe(204);
+    expect((await h.send('issue_comment', comment('<!-- trellis:stopped -->'))).status).toBe(204);
+    expect(h.store.rows).toEqual([]);
+  });
+});
+
+describe('closeDeclared', () => {
+  const merged = pull({action: 'closed', merged: true, body: 'Closes #3, closes #4, fixes #5'});
+
+  it('is off by default', async () => {
+    const h = harness({github: {issues: {3: {open: true}}}});
+    expect((await h.send('pull_request', merged)).status).toBe(204);
+    expect(h.github.calls).toEqual([]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('closes the open issues a merged pull request declares, under a ref', async () => {
+    const h = harness({config: {pullRequest: {closeDeclared: true}}, github: {issues: {3: {open: true}, 4: {open: false}, 5: {open: true}}}});
+    await h.send('pull_request', merged);
+    expect(h.github.calls.filter(call => call.method === 'close').map(call => call.args[0])).toEqual([3, 5]);
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: null, ref: 'pr#20', outcome: 'merged', detail: 'closed #3, #5'});
+  });
+
+  it('logs and alerts a close that fails', async () => {
+    const h = harness({config: {pullRequest: {closeDeclared: true}}, github: {issues: {3: {open: true}}, failing: {close: 500}}});
+    await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}));
+    expect(lastRow(h.store)?.detail).toBe('failed #3: close 500 close failed');
+    expect(h.notifier.sent).toEqual([messages(h.config).closeFailed(3, 20, 'close 500 close failed')]);
+    expect(errors).toHaveBeenCalled();
+  });
+});
+
+describe('onPullRequest', () => {
+  it('is called with the state, and again on a redelivery', async () => {
+    const onPullRequest = vi.fn(async () => undefined);
+    const h = harness({hooks: {onPullRequest}, config: {pullRequest: {closeDeclared: true}}});
+    await h.send('pull_request', pull({action: 'closed', merged: true}), 'pr-1');
+    await h.send('pull_request', pull({action: 'closed', merged: true}), 'pr-1');
+    expect(onPullRequest).toHaveBeenCalledTimes(2);
+    expect(onPullRequest).toHaveBeenCalledWith(expect.objectContaining({pull: 20, action: 'closed', state: 'merged'}), expect.anything());
+    await h.send('pull_request', pull({action: 'labeled', label: 'x'}));
+    expect(onPullRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('POST /runs/finish', () => {
+  const report = {issue: 7, routine: 'run-m', outcome: 'pr', detail: 'PR #20', session_url: SESSION, weight: 3};
+
+  it('refuses a missing, wrong or empty secret with 401', async () => {
+    expect((await harness().post('/runs/finish', report, 'wrong')).status).toBe(401);
+    const h = harness({env: {...ENV, FINISH_SECRET: ''}});
+    expect((await h.post('/runs/finish', report, '')).status).toBe(401);
+  });
+
+  it.each<[string, unknown]>([
+    ['not JSON', 'nope'],
+    ['an issue that is not a positive integer', {...report, issue: 0}],
+    ['a ref too long', {...report, ref: 'x'.repeat(101)}],
+    ['neither issue nor ref', {routine: 'run-m', outcome: 'pr'}],
+    ['no routine', {...report, routine: ''}],
+    ['a routine too long', {...report, routine: 'r'.repeat(101)}],
+    ['a blank routine', {...report, routine: '   '}],
+    ['an unknown outcome', {...report, outcome: 'merged'}]
+  ])('refuses %s with 400', async (_name, body) => {
+    expect((await harness().post('/runs/finish', body)).status).toBe(400);
+  });
+
+  it('alerts, appends a finish row, and calls onFinish with the raw body', async () => {
+    const onFinish = vi.fn(async () => undefined);
+    const h = await started({hooks: {onFinish}});
+    const response = await h.post('/runs/finish', {...report, detail: 'x'.repeat(2100)});
+    expect(await response.text()).toBe('recorded');
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', issue: 7, routine: 'run-m', outcome: 'pr', session_url: SESSION, detail: 'x'.repeat(2000)});
+    expect(h.notifier.sent.at(-1)).toContain('#7 run-m: pull request opened');
+    expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({issue: 7, routine: 'run-m', outcome: 'pr'}), expect.objectContaining({weight: 3}), expect.anything());
+  });
+
+  it('leaves out a session URL that is not a cloud session', async () => {
+    const h = harness();
+    await h.post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
+    expect(lastRow(h.store)?.session_url).toBeNull();
+    expect(h.notifier.sent[0]).not.toContain('evil');
+    const onFinish = vi.fn(async () => undefined);
+    await harness({hooks: {onFinish}}).post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
+    expect(onFinish).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({session_url: undefined, weight: 3}), expect.anything());
+  });
+
+  it('hands onFinish no session_url the run did not send', async () => {
+    const raws: Record<string, unknown>[] = [];
+    await harness({hooks: {onFinish: async (_finish, raw) => {
+      raws.push(raw);
+    }}}).post('/runs/finish', {issue: 7, routine: 'run-m', outcome: 'pr'});
+    expect(raws.map(raw => Object.keys(raw))).toEqual([['issue', 'routine', 'outcome']]);
+  });
+
+  it('does not alert again a fire GitHub already closed', async () => {
+    const h = await started();
+    await h.send('issues', labeled({action: 'unlabeled', labels: ['M']}));
+    const before = h.notifier.sent.length;
+    await h.post('/runs/finish', report);
+    expect(h.notifier.sent).toHaveLength(before);
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', outcome: 'pr'});
+  });
+
+  it('answers 500 when the row cannot be appended, the alert sent', async () => {
+    const h = harness();
+    h.store.append = async () => {
+      throw new Error('D1 down');
+    };
+    await expect(h.post('/runs/finish', report)).rejects.toThrow('D1 down');
+    expect(h.notifier.sent).toHaveLength(1);
+  });
+});
+
+describe('POST /runs/waiting', () => {
+  const wait = {issue: 7, branch: '7-thing', type: 'permission_prompt', message: 'Bash rm', session_url: SESSION};
+
+  it('refuses a wrong secret with 401', async () => {
+    expect((await harness().post('/runs/waiting', wait, 'wrong')).status).toBe(401);
+  });
+
+  it.each<[string, unknown]>([
+    ['not JSON', 'nope'],
+    ['an issue that is not a positive integer', {...wait, issue: -1}],
+    ['a branch too long', {...wait, branch: 'b'.repeat(201)}],
+    ['neither issue nor branch', {type: 'permission_prompt', message: 'x'}],
+    ['an unknown type', {...wait, type: 'idle'}],
+    ['an empty message', {...wait, message: ' '}]
+  ])('refuses %s with 400', async (_name, body) => {
+    expect((await harness().post('/runs/waiting', body)).status).toBe(400);
+  });
+
+  it('alerts the wait and writes no row, leaving out an unknown session URL', async () => {
+    const h = harness();
+    expect(await (await h.post('/runs/waiting', {...wait, session_url: 'https://evil.example/x'})).text()).toBe('sent');
+    expect(h.notifier.sent).toEqual([messages(h.config).waiting({issue: 7, branch: '7-thing', type: 'permission_prompt', message: 'Bash rm'})]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('answers 502 when the notifier fails', async () => {
+    const h = harness();
+    h.notifier.result = {ok: false, error: 'down'};
+    expect((await h.post('/runs/waiting', wait)).status).toBe(502);
+  });
+});
+
+describe('failures', () => {
+  it('goes on with the fire when the notifier fails, and logs it in the detail', async () => {
+    const h = harness({fires: fireFixtures(503)});
+    h.notifier.result = {ok: false, error: 'down'};
+    expect((await h.send('issues', labeled())).status).toBe(502);
+    expect(lastRow(h.store)?.detail).toBe('503 {"error":"busy"} | alert failed: down');
+    expect(errors).toHaveBeenCalled();
+  });
+
+  it('fires nothing when the claim throws', async () => {
+    const h = harness();
+    h.store.claim = async () => {
+      throw new Error('D1 down');
+    };
+    await expect(h.send('issues', labeled())).rejects.toThrow('D1 down');
+    expect(h.fetch.requests).toEqual([]);
+  });
+
+  it.each<[string, Parameters<typeof harness>[0], string]>([
+    ['a fire', {}, OUTCOME_FIRED],
+    ['a refused fire', {fires: fireFixtures(503)}, OUTCOME_REJECTED],
+    ['a hold', {github: {issues: {7: {body: 'Gates: money', authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}}}, `${HOLD_GATE}money`]
+  ])('logs and alerts a row it cannot write after %s', async (_name, options, outcome) => {
+    const h = harness(options);
+    h.store.complete = async () => {
+      throw new Error('D1 down');
+    };
+    await h.send('issues', labeled());
+    expect(h.notifier.sent.at(-1)).toBe(messages(h.config).logFailed({issue: 7}, outcome.startsWith('hard') ? undefined : 'run-m', outcome, 'Error: D1 down'));
+    expect(errors).toHaveBeenCalled();
+  });
+
+  it('logs and alerts a finish row it cannot write in a close', async () => {
+    const h = await started();
+    h.store.complete = async () => {
+      throw new Error('D1 down');
+    };
+    expect(await (await h.send('issues', labeled({action: 'unlabeled', labels: ['M']}))).text()).toBe('closed run-m');
+    expect(h.notifier.sent.at(-1)).toBe(messages(h.config).logFailed({issue: 7}, 'run-m', 'stopped', 'Error: D1 down'));
+  });
+});
+
+describe('the dependency hold in the log', () => {
+  it('stays listed after another label, a comment and a pull request on the issue', async () => {
+    const h = harness({github: {issues: {7: {body: `Depends on: #3\n\n${PLAN}`, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}, 3: {open: true}}}, config: {pullRequest: {closeDeclared: true, closeOn: {opened: true}}}});
+    await h.send('issues', labeled());
+    expect(await h.store.heldForDependency()).toEqual([7]);
+    await h.send('issues', labeled({label: 'bug'}));
+    await h.send('issue_comment', comment('A thought.'));
+    await h.send('pull_request', pull({action: 'opened'}));
+    await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}));
+    expect(await h.store.heldForDependency()).toEqual([7]);
+  });
+});
+
+describe('the client', () => {
+  it('reaches no merge and no GraphQL in any delivery or route', async () => {
+    const issue = {number: 7, title: 't', body: `Depends on: #3\n\n${PLAN}`, state: 'open', labels: [{name: 'autonomy-run'}, {name: 'M'}], assignees: [], user: {login: 'alice'}, author_association: 'OWNER'};
+    const fetch = recordingFetch([
+      ...fireFixtures(),
+      {method: 'GET', path: '/repos/owner/repo/issues/7', body: issue},
+      {method: 'GET', path: '/repos/owner/repo/issues/8', body: {...issue, number: 8, body: PLAN}},
+      {method: 'GET', path: '/repos/owner/repo/issues/3', body: {...issue, number: 3, state: 'open'}},
+      {method: 'GET', path: /^\/repos\/owner\/repo\/issues\/\d+\/comments$/, body: []},
+      {method: 'POST', path: /\/comments$/, status: 201, body: {}},
+      {method: 'POST', path: /\/labels$/, body: []},
+      {method: 'DELETE', path: /\/labels\//, body: []},
+      {method: 'PATCH', path: /^\/repos\/owner\/repo\/issues\/\d+$/, body: {...issue, state: 'closed'}}
+    ]);
+    const config = configOf({sessionComment: true, pullRequest: {closeDeclared: true, closeOn: {opened: true, label: 'ready'}}});
+    const dispatcher = createDispatcher(config, {notifier: recordingNotifier()});
+    const deps: Deps = {store: new MemoryEventStore(), fetch, now: () => new Date()};
+    const send = async (event: string, payload: unknown) => dispatcher.fetch(await signedWebhook({secret: SECRET, event, delivery: `x-${++deliveries}`, payload}), ENV, deps);
+    const post = async (path: string, body: unknown) => dispatcher.fetch(new Request(`https://dispatcher.example${path}`, {method: 'POST', headers: {Authorization: `Bearer ${FINISH}`}, body: JSON.stringify(body)}), ENV, deps);
+    await send('ping', {});
+    await send('issues', labeled());
+    await send('issues', labeled({issue: 8}));
+    await send('issue_comment', comment('<!-- trellis:stopped -->\nstop', 'MEMBER', 8));
+    await send('issues', labeled({issue: 8}));
+    await send('issues', labeled({action: 'unlabeled', labels: ['M'], issue: 8}));
+    await send('pull_request', pull({action: 'opened', branch: '8-x'}));
+    await send('pull_request', pull({action: 'labeled', label: 'ready', branch: '8-x'}));
+    await send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}));
+    await send('workflow_job', {});
+    await post('/runs/finish', {issue: 8, routine: 'run-m', outcome: 'pr'});
+    await post('/runs/waiting', {issue: 8, type: 'permission_prompt', message: 'x'});
+    const github = fetch.requests.filter(each => each.url.startsWith('https://api.github.com/'));
+    expect(github.map(each => each.method)).toEqual(expect.arrayContaining(['GET', 'POST', 'DELETE', 'PATCH']));
+    expect(fetch.requests.filter(each => /\/merge|\/graphql/.test(new URL(each.url).pathname))).toEqual([]);
+  });
+});
+
+describe('the context', () => {
+  it('builds a real client from the token when deps give none, and none without it', async () => {
+    const seen: (Ctx['github'])[] = [];
+    const hooks: DispatcherHooks = {route: async (_request, _url, ctx) => {
+      seen.push(ctx.github);
+      return new Response('ok');
+    }};
+    const config = configOf();
+    const deps: Deps = {store: new MemoryEventStore(), fetch: recordingFetch(), now: () => new Date()};
+    await createDispatcher(config, {hooks}).fetch(new Request('https://dispatcher.example/x'), ENV, deps);
+    await createDispatcher(config, {hooks}).fetch(new Request('https://dispatcher.example/x'), {}, deps);
+    expect(seen[0]).not.toBeNull();
+    expect(seen[1]).toBeNull();
+  });
+});

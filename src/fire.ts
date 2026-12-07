@@ -1,3 +1,15 @@
+/** The link of a cloud session, the one host a fire, a finish or a wait may name; any other is dropped. */
+const SESSION_URL = /^https:\/\/claude\.ai\/code\/[\w-]{1,100}$/;
+
+/**
+ * A session URL as given, when it is a cloud session's.
+ * @param value - What a response or a body carried
+ * @returns The URL, or undefined for anything else
+ */
+export function cloudSession(value: unknown): string | undefined {
+  return typeof value === 'string' && SESSION_URL.test(value) ? value : undefined;
+}
+
 export interface RoutineTarget {
   url: string;
   token: string;
@@ -6,6 +18,10 @@ export interface RoutineTarget {
 export interface FireResult {
   ok: boolean;
   status: number;
+  /**
+   * The session URL an accepted fire answers, only when it is a cloud session's
+   * (`https://claude.ai/code/<id>`): a URL on any other host is dropped, never returned.
+   */
   sessionUrl?: string;
   error?: string;
 }
@@ -62,7 +78,7 @@ export async function fireRoutine(target: RoutineTarget, text: string, fetchImpl
 function sessionUrlOf(body: string): string | undefined {
   try {
     const parsed = JSON.parse(body) as {claude_code_session_url?: unknown;} | null;
-    return typeof parsed?.claude_code_session_url === 'string' ? parsed.claude_code_session_url : undefined;
+    return cloudSession(parsed?.claude_code_session_url);
   } catch {
     return undefined;
   }
