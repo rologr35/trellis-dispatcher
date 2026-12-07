@@ -23,7 +23,7 @@
     "./testing": "./src/testing/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.v5.json",
+    "typecheck": "tsc --noEmit && node -e \"const found = JSON.parse(require('fs').readFileSync('node_modules/@cloudflare/workers-types-v5/package.json', 'utf8')).version; if(!found.startsWith('5.')) { console.error('expected @cloudflare/workers-types-v5 at major 5, found ' + found); process.exit(1); }\" && tsc --noEmit -p tsconfig.v5.json",
     "lint": "eslint src template eslint.config.mjs vitest.config.ts",
     "test": "vitest run"
   },
@@ -33,6 +33,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",
     "@cloudflare/workers-types": "^4.20260702.1",
+    "@cloudflare/workers-types-v5": "npm:@cloudflare/workers-types@^5.20261203.1",
     "@eslint/js": "^9.39.5",
     "eslint": "^9.39.5",
     "typescript": "^5.9.3",

@@ -1,8 +1,8 @@
 {
-  "//": "The sources and the template against @cloudflare/workers-types 5, which the peer range accepts and wrangler asks for. The workers pool locks that copy; the suites run on 4.",
+  "//": "The sources and the template against @cloudflare/workers-types 5, which the peer range accepts and wrangler asks for: the devDependency alias @cloudflare/workers-types-v5. The suites run on 4.",
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "types": ["./node_modules/@cloudflare/vitest-pool-workers/node_modules/@cloudflare/workers-types"]
+    "types": ["@cloudflare/workers-types-v5"]
   },
   "include": ["src/**/*.ts", "template/src/**/*.ts"],
   "exclude": ["src/**/*.test.ts", "src/**/*.d.ts"]

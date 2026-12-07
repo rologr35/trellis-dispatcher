@@ -39,9 +39,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: |
-          version=$(node -p "require('$GITHUB_WORKSPACE/package-lock.json').packages['node_modules/@cloudflare/vitest-pool-workers/node_modules/wrangler'].version")
-          test -n "$version"
-          test "$version" != undefined
+          key=node_modules/@cloudflare/vitest-pool-workers/node_modules/wrangler
+          version=$(node -p "require('$GITHUB_WORKSPACE/package-lock.json').packages['$key']?.version ?? ''")
+          if [ -z "$version" ]; then
+            echo "expected a version of wrangler at $key in package-lock.json, found none" >&2
+            exit 1
+          fi
           npx --yes "wrangler@$version" deploy --dry-run --config "$GITHUB_WORKSPACE/template/wrangler.jsonc" --outdir "$RUNNER_TEMP/template"
         working-directory: ${{ runner.temp }}
         env:
