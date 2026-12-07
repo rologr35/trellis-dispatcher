@@ -60,7 +60,8 @@ export interface DispatcherHooks {
   otherEvent?(event: string, payload: unknown, ctx: Ctx): Promise<Response | null>;
   /**
    * A reason to skip a run label, asked before its thread is read, and again after the read when the
-   * issue then carries another class, with the labels and the class it carries now.
+   * issue then carries another class, with the labels and the class it carries now. It can thus be
+   * asked twice for one delivery: a brake that spends something keys it on the issue, not on the call.
    */
   brake?(labeled: LabeledIssue, ctx: Ctx): Promise<string | null>;
   /** A reason to hold a run label, asked after the core's holds. It makes its own writes. */
@@ -284,8 +285,8 @@ async function fromIssue(payload: unknown, deliveryId: string, ctx: Ctx, hooks: 
 }
 
 /**
- * The run label on a claimed delivery: decided, braked, read, decided again on the read, held, and
- * fired when nothing stops it. The read is the newer truth: a delivery late, redelivered or already
+ * The run label on a claimed delivery: decided, braked, read, decided again on the read (and braked
+ * again for another class), held, and fired when nothing stops it. The read is the newer truth: a delivery late, redelivered or already
  * withdrawn fires nothing, and the class the issue carries now is the one fired.
  * @param labeled - The issue as the delivery carried it
  * @param deliveryId - The claimed delivery

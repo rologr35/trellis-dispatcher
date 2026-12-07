@@ -256,6 +256,7 @@ What a consumer may have to change:
 
 - An `EventStore` of your own adds `holdKeptLabel`.
 - `LabeledPullRequest` and `PullRequestState` carry `sameRepository`.
+- A `brake` can be asked twice for one delivery, so one that counts or reserves what it lets through keys that on the issue, not on the call.
 - In your suite, a fake issue that should fire carries the run label, and a `pull_request` payload that should close a fire names `head.repo.full_name` and `base.repo.full_name`.
 
 ## License
