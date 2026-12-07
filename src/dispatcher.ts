@@ -61,7 +61,8 @@ export interface DispatcherHooks {
   /**
    * A reason to skip a run label, asked before its thread is read, and again after the read when the
    * issue then carries another class, with the labels and the class it carries now. It can thus be
-   * asked twice for one delivery: a brake that spends something keys it on the issue, not on the call.
+   * asked twice for one delivery, and a null answer is no run: the read, a hold or a missing target
+   * can still stop it. A brake that limits runs counts the fires of the log, not its own answers.
    */
   brake?(labeled: LabeledIssue, ctx: Ctx): Promise<string | null>;
   /** A reason to hold a run label, asked after the core's holds. It makes its own writes. */
