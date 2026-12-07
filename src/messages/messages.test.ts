@@ -170,6 +170,16 @@ describe('waitWithdrawn', () => {
   });
 });
 
+describe('waitNotWithdrawn', () => {
+  it('es', () => {
+    expect(es.waitNotWithdrawn({issue: 7})).toBe(`#7: no se pudo registrar el retiro; su espera de una dependencia sigue en pie. Escribe de nuevo la marca de parada\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.waitNotWithdrawn({issue: 7})).toBe(`#7: the withdrawal could not be recorded; its wait for a dependency still stands. Write the stop mark again\n${URL_7}`);
+  });
+});
+
 describe('closeFailed', () => {
   it('es', () => {
     expect(es.closeFailed(7, 9, 'close 500')).toBe(`No se pudo cerrar #7 que la PR #9 declara: close 500\n${URL_7}`);

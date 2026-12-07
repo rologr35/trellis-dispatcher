@@ -1319,18 +1319,27 @@ describe('a withdrawn wait', () => {
       return remove(issue, label);
     };
     await h.tick();
+    expect(h.github.calls.filter(call => call.method === 'removeLabel')).toHaveLength(1);
     expect(added(h)).toEqual([]);
+    expect(h.store.rows).toContainEqual(expect.objectContaining({ref: releaseRef(7), outcome: OUTCOME_WAIT_ENDED}));
   });
 
-  it('is not confirmed when its row cannot be written', async () => {
+  it('says the wait still stands when its row cannot be written', async () => {
     const {h} = await held(false);
     const complete = h.store.complete.bind(h.store);
     h.store.complete = async (delivery, event) => {
       if(event.outcome === OUTCOME_WAIT_WITHDRAWN) throw new Error('D1 down');
       await complete(delivery, event);
     };
+    expect(await (await h.send('issue_comment', comment(TRELLIS_STOP_MARK))).text()).toBe('wait withdrawal not recorded');
+    expect(h.notifier.sent).toEqual([
+      messages(h.config).logFailed({issue: 7}, undefined, OUTCOME_WAIT_WITHDRAWN, 'Error: D1 down'),
+      messages(h.config).waitNotWithdrawn({issue: 7})
+    ]);
+    expect(await h.store.heldForDependency()).toEqual([7]);
+    h.store.complete = complete;
     await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
-    expect(h.notifier.sent).toEqual([messages(h.config).logFailed({issue: 7}, undefined, OUTCOME_WAIT_WITHDRAWN, 'Error: D1 down')]);
+    expect(await h.store.heldForDependency()).toEqual([]);
   });
 
   it('is in the log before its alert is sent, and keeps the failure of the alert', async () => {

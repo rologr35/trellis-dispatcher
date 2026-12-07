@@ -40,6 +40,7 @@ export const es: Words = {
   planHold: run => `El dispatcher no lanza ${run}: el plan no lleva la línea \`Gates:\`.`,
   planHoldNext: (run, notReady) => `Una enmienda la añade, \`Gates: ninguno\` o los gates que toca; luego se quita \`${notReady}\` y se pone \`${run}\`.`,
   waitWithdrawn: 'se retiró su espera de una dependencia; el dispatcher ya no lo retoma',
+  waitNotWithdrawn: 'no se pudo registrar el retiro; su espera de una dependencia sigue en pie. Escribe de nuevo la marca de parada',
   withdrawn: 'mandato retirado: la corrida se detendrá en su siguiente comprobación; si aun así abre una PR, se cierra sin mezclar',
   personStarts: 'una persona arranca cada corrida'
 };

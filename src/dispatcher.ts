@@ -497,11 +497,13 @@ async function withdrawWait(issue: number, sender: string, detail: string | unde
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   const row = {kind: 'skip', issue, outcome: OUTCOME_WAIT_WITHDRAWN, actor: sender || undefined, detail} as const;
   // Written before the alert, unlike other skips: the unblock pass runs on the row, not on the
-  // message, and a wait whose row failed stands, so it is not confirmed.
-  if(await record(deliveryId, row, ctx)) {
-    const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
-    if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
+  // message, and a wait whose row failed stands, which the person is told: a redelivery is a duplicate.
+  if(!await record(deliveryId, row, ctx)) {
+    await notify(ctx, ctx.messages.waitNotWithdrawn({issue}));
+    return new Response('wait withdrawal not recorded');
   }
+  const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
+  if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
   return new Response(`skipped: ${OUTCOME_WAIT_WITHDRAWN}`);
 }
 

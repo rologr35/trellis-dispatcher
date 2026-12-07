@@ -157,7 +157,7 @@ A person cancels a wait for a dependency, after which the core neither resumes n
 - with a stop mark in a trusted author's comment, which always works;
 - or by taking the run label off, while it is one the hold could not take off. The core judges this by its log and not by who sent the delivery, so it works when the token is the person's own.
 
-Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over: if it is still on the issue after a stop mark, take it off first, since the core does not. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
+Either is logged as `wait withdrawn` and alerted; when that row cannot be written, the alert says the wait still stands. Putting the run label again starts over: if it is still on the issue after a stop mark, take it off first, since the core does not. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
 
 ## The scheduled passes
 
@@ -261,7 +261,7 @@ No new migration.
 What a consumer may have to change:
 
 - An `EventStore` of your own adds `releaseTookLabel`.
-- `Words` and `Messages` carry `waitWithdrawn`.
+- `Words` and `Messages` carry `waitWithdrawn` and `waitNotWithdrawn`.
 
 ### 0.1.1
 
