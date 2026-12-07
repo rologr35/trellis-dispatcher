@@ -65,6 +65,7 @@ export interface Words {
   noTarget: string;
   notRead(run: string, reason: string): string;
   holdWriteFailed(failures: string): string;
+  releaseFailed(failure: string): string;
   closeFailed(issue: number, pull: number, error: string): string;
   logFailed(outcome: string, error: string): string;
   sessionLine(url: string, routine: string, at: string): string;
@@ -107,6 +108,8 @@ export interface Messages {
   notRead(subject: Subject, reason: string): string;
   /** A hold whose label or comment GitHub refused. */
   holdWriteFailed(subject: Subject, failures: readonly string[]): string;
+  /** A run label a hold left on that could not be taken off or put back once its dependencies closed. */
+  releaseFailed(subject: Subject, failure: string): string;
   /** An issue a merged pull request declares and that could not be closed. */
   closeFailed(issue: number, pull: number, error: string): string;
   /** A decision whose row could not be written. */
@@ -184,6 +187,7 @@ export function messages(config: MessageConfig): Messages {
     noTarget: (subject, routine) => lines(`${name(subject)} ${routine}: ${words.noTarget}`, link(subject.issue)),
     notRead: (subject, reason) => lines(`${name(subject)}: ${words.notRead(run, reason)}`, link(subject.issue)),
     holdWriteFailed: (subject, failures) => lines(`${name(subject)}: ${words.holdWriteFailed(failures.join('; '))}`, link(subject.issue)),
+    releaseFailed: (subject, failure) => lines(`${name(subject)}: ${words.releaseFailed(failure)}`, link(subject.issue)),
     closeFailed: (issue, pull, error) => lines(words.closeFailed(issue, pull, error), link(issue)),
     logFailed: (subject, routine, outcome, error) => lines(`${[name(subject), routine].filter(Boolean).join(' ')}: ${words.logFailed(outcome, error)}`, link(subject.issue)),
     sessionLine: (sessionUrl, routine, now) => words.sessionLine(sessionUrl, routine, localMinute(now, config.timeZone)),

@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {hmacHex, timingSafeEqual} from './signature';
+import {hmacHex, sha256Hex, timingSafeEqual} from './signature';
 
 describe('hmacHex', () => {
   it('matches the example of GitHub documentation for X-Hub-Signature-256', async () => {
@@ -25,5 +25,13 @@ describe('timingSafeEqual', () => {
     expect(timingSafeEqual('sha256=abc', 'sha256=abd')).toBe(false);
     expect(timingSafeEqual('xha256=abc', 'sha256=abc')).toBe(false);
     expect(timingSafeEqual('abc', 'abcd')).toBe(false);
+  });
+});
+
+describe('sha256Hex', () => {
+  it('answers the SHA-256 of a text, as long whatever the text', async () => {
+    expect(await sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    expect(await sha256Hex('')).toHaveLength(64);
+    expect(await sha256Hex('x'.repeat(1000))).toHaveLength(64);
   });
 });

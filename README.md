@@ -9,7 +9,7 @@ The core never merges. See [What the core never does](#what-the-core-never-does)
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.1.0
+npm install github:rologr35/trellis-dispatcher#v0.1.1
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -118,14 +118,18 @@ A run label on an issue with one class label fires that class's routine, `routin
 
 The fire is skipped, and the skip logged with its reason, when the issue is closed or assigned, carries a not-ready label or `labels.human`, has no class label or more than one, or its class has no routine.
 
+The delivery is not the last word. Before it fires, the core reads the issue again and decides once more on what it reads: a delivery that arrives late, or one redelivered by hand, fires nothing on an issue since closed or assigned, and the class the issue carries now is the one fired. When the run label is no longer on it, the skip is logged as `<run label> taken off`, with `#<n>` in `detail` and no issue, so that it ends no dependency hold. A label taken off after that read and before the fire's row is written goes unnoticed.
+
+A Worker cut off between the fire and its row leaves a run that goes on with no row. Its claim stays pending until the first cron tick past `timings.pendingAfterMinutes`, which is never less than `MIN_PENDING_AGE_MINUTES`, and then expires. No pass reconciles the run: nothing alerts that it never closed, and only its own report to `POST /runs/finish` reaches the log.
+
 A fire closes when:
 
 - the run label is taken off;
 - a trusted author's comment opens with a stop mark (`marks.stop`, by default trellis's `<!-- trellis:stopped -->`);
-- a pull request from the issue's branch (`pullRequest.issueBranch`) is opened, when `pullRequest.closeOn.opened` is set, or gets `pullRequest.closeOn.label`;
+- a pull request from the issue's branch (`pullRequest.issueBranch`) is opened, when `pullRequest.closeOn.opened` is set, or gets `pullRequest.closeOn.label`. The branch must be of the repository itself: a pull request from a fork closes nothing;
 - the routine reports its end to `POST /runs/finish`.
 
-With `pullRequest.closeDeclared`, a merged pull request closes the issues it declares (`Closes #<n>`). Leave it off where trellis's workflow already closes them. With `sessionComment`, the fire writes the session's link on the issue.
+With `pullRequest.closeDeclared`, a merged pull request closes the issues it declares (`Closes #<n>`), and never a pull request it names so. Leave it off where trellis's workflow already closes them. With `sessionComment`, the fire writes the session's link on the issue.
 
 A refused fire is retried by the cron (see [The scheduled passes](#the-scheduled-passes)), with the routine of the same person.
 
@@ -139,12 +143,14 @@ Before it fires, the core reads the issue and its comments once. When no trusted
 
 Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding.
 
-`hooks.brake` can skip a run before the thread is read. `hooks.hold` can hold it after the core's holds, and makes its own writes.
+`hooks.brake` can skip a run before the thread is read, and is asked again when the read shows another class. `hooks.hold` can hold it after the core's holds, and makes its own writes.
 
 When a held issue's dependencies all close, `start` decides what happens:
 
 - `person` (the default): the core alerts that the issue is ready, and a person labels it again.
 - `label`: the core puts the run label back itself, but for a class in `labels.humanOnlyClasses` (by default `L`), which it only alerts.
+
+When the hold could not take the run label off (GitHub failed, other than with a 404), the label is still on the issue once its dependencies close. The core then takes it off itself, and goes on as above: it puts it back, or alerts. A write of that release that fails is alerted once a day per issue, and tried again on the next tick.
 
 ## The scheduled passes
 
@@ -154,7 +160,7 @@ When a held issue's dependencies all close, `start` decides what happens:
 2. `sweepUnclosed`: alerts once for each fire with no close after `timings.unclosedAfterHours`. `hooks.onUnclosed(fire, ctx)` is asked first; when it answers true, the hook has dealt with the fire and the core sends nothing.
 3. `retryRejected`: fires each refused fire again, with the routine of the person who labelled the issue, while the issue still asks for it. After `timings.maxRetries` attempts, it gives up and alerts once.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
-5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says.
+5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
 
 Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
 
@@ -166,7 +172,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 |---|---|
 | `route` | A route the core does not serve. |
 | `otherEvent` | A GitHub event the core does not read. |
-| `brake` | A run label, before the thread is read: a reason skips it. |
+| `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
 | `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
@@ -219,7 +225,7 @@ const response = await dispatcher.fetch(request, {GITHUB_WEBHOOK_SECRET: 'webhoo
   store: new MemoryEventStore(),
   fetch: recordingFetch(),
   now: () => new Date(),
-  github: new FakeGithub({issues: {12: {body: plan, authorAssociation: 'OWNER'}}})
+  github: new FakeGithub({issues: {12: {body: plan, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}})
 });
 ```
 
@@ -230,6 +236,28 @@ The core never merges. It holds no merge token. Its GitHub client has no call th
 It never starts an issue a person did not label. The only label it puts back itself is the run label of an issue it held for a dependency, and only when `start` is `label`.
 
 It writes no comment about the state of a run beyond its holds and, with `sessionComment`, the session's link.
+
+## Releases
+
+Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.1.1
+
+No new migration.
+
+- The first fire reads the issue again, and fires nothing when it is no longer open, unassigned and labelled to run.
+- A declared close skips pull requests.
+- A hold that could not take the run label off is released once its dependencies close.
+- A pull request from a fork closes no fire.
+- `hooks.brake` is asked again when the read before a fire shows another class than the delivery.
+- The finish secret is compared by its digest, so its length does not leak.
+
+What a consumer may have to change:
+
+- An `EventStore` of your own adds `holdKeptLabel`.
+- `LabeledPullRequest` and `PullRequestState` carry `sameRepository`.
+- A `brake` can be asked twice for one delivery, and its null answer is no run, so one that limits runs counts the fires of the log, not its own answers.
+- In your suite, a fake issue that should fire carries the run label, and a `pull_request` payload that should close a fire names `head.repo.full_name` and `base.repo.full_name`.
 
 ## License
 

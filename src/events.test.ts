@@ -391,4 +391,28 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await store.heldForDependency()).toEqual([4]);
     });
   });
+
+  describe('holdKeptLabel', () => {
+    const wait = (issue: number, detail?: string) => store.append({kind: 'skip', issue, outcome: `${HOLD_WAITING}#6`, detail});
+
+    it('answers whether the latest waiting row records that taking the label off failed', async () => {
+      await wait(1, 'removeLabel 500 busy');
+      await wait(2, 'comment 500 busy');
+      await wait(3);
+      await wait(4, 'removeLabel 500 busy');
+      await wait(4);
+      await wait(5);
+      await wait(5, 'removeLabel 502 busy; comment 502 busy | alert failed: down');
+      expect(await Promise.all([1, 2, 3, 4, 5].map(issue => store.holdKeptLabel(issue)))).toEqual([true, false, false, false, true]);
+    });
+
+    it('reads only waiting rows of the issue', async () => {
+      await wait(1, 'removeLabel 500 busy');
+      await store.append({kind: 'skip', issue: 1, outcome: OUTCOME_PENDING});
+      await store.append({kind: 'skip', issue: 2, outcome: `${HOLD_GATE}deploy`, detail: 'removeLabel 500 busy'});
+      expect(await store.holdKeptLabel(1)).toBe(true);
+      expect(await store.holdKeptLabel(2)).toBe(false);
+      expect(await store.holdKeptLabel(9)).toBe(false);
+    });
+  });
 });

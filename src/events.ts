@@ -42,6 +42,18 @@ export const INVALID_TOKEN_DELIVERY_PREFIX = 'invalid-token:';
 /** The outcome of a skip that waits for a dependency: `waiting for #<n>`. */
 export const HOLD_WAITING = 'waiting for ';
 
+/** The call that takes a label off, which opens the detail of a hold that could not take the run label off. */
+export const REMOVE_LABEL_CALL = 'removeLabel';
+
+/**
+ * Whether a hold's detail records that taking the run label off failed: the one reading of it.
+ * @param detail - The detail of the hold's row
+ * @returns Whether it does
+ */
+export function recordsKeptLabel(detail: string | null | undefined): boolean {
+  return detail?.startsWith(`${REMOVE_LABEL_CALL} `) ?? false;
+}
+
 /** The outcome of a skip whose plan names a gate. */
 export const HOLD_GATE = 'hard gate: ';
 
@@ -214,6 +226,13 @@ export interface EventStore {
    * @returns The issue numbers, ascending
    */
   heldForDependency(): Promise<number[]>;
+  /**
+   * Whether the latest dependency hold of an issue could not take its run label off, so the label
+   * still on it is the hold's to release and not one somebody put since.
+   * @param issue - The issue
+   * @returns Whether it could not; false for an issue never held for a dependency
+   */
+  holdKeptLabel(issue: number): Promise<boolean>;
 }
 
 /** A row of `events` as D1 answers it. */
@@ -444,5 +463,11 @@ export class D1EventStore implements EventStore {
           AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') NOT IN ('${OUTCOME_PENDING}', '${OUTCOME_EXPIRED}'))))
       ORDER BY r.issue`).bind(HOLD_WAITING, HOLD_WAITING, HOLD_WAITING, HOLD_WAITING).all<{issue: number;}>();
     return results.map(row => row.issue);
+  }
+
+  async holdKeptLabel(issue: number): Promise<boolean> {
+    const row = await this.#db.prepare(`SELECT detail FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
+      ORDER BY created_at DESC, id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING).first<Pick<EventRow, 'detail'>>();
+    return recordsKeptLabel(row?.detail);
   }
 }
