@@ -144,7 +144,7 @@ describe('a comment', () => {
 describe('a pull request', () => {
   it('reads a label added to it with its head branch and sender', () => {
     expect(parsePullRequestLabeled({action: 'labeled', label: {name: 'ready'}, sender: {login: 'alice'}, pull_request: {number: 20, head: {ref: '12-fix'}}}))
-      .toEqual({label: 'ready', pull: 20, branch: '12-fix', sender: 'alice'});
+      .toEqual({label: 'ready', pull: 20, branch: '12-fix', sender: 'alice', sameRepository: false});
     expect(parsePullRequestLabeled({action: 'unlabeled', label: {name: 'ready'}, pull_request: {number: 20, head: {ref: '12-fix'}}})).toBeNull();
   });
 
@@ -169,7 +169,7 @@ describe('a pull request', () => {
     ['closed', false, 'closed']
   ])('reads %s (merged %s) as %s, with its branch and body', (action, merged, state) => {
     expect(parsePullRequestState({action, pull_request: {number: 20, merged, body: 'Closes #12', head: {ref: '12-fix'}}}))
-      .toEqual({pull: 20, action, state, branch: '12-fix', body: 'Closes #12'});
+      .toEqual({pull: 20, action, state, branch: '12-fix', body: 'Closes #12', sameRepository: false});
   });
 
   it('answers null for a delivery that neither writes nor ends it', () => {
@@ -201,5 +201,22 @@ describe('closesIssues', () => {
     expect(closesIssues('Closes owner/repo#8\nFixes https://github.com/owner/repo/issues/9\nCloses other/repo#10\nCloses https://github.com/other/repo/issues/11', REPOSITORY)).toEqual([8, 9]);
     expect(closesIssues('Fixes https://github.com/owner/repo/pull/6', REPOSITORY)).toEqual([]);
     expect(closesIssues('Fixes http://github.com/owner/repo/issues/12\nCloses https://www.github.com/Owner/Repo/issues/13', REPOSITORY)).toEqual([12, 13]);
+  });
+});
+
+describe('the repository of a pull request head', () => {
+  const repo = (name: string) => ({repo: {full_name: name}});
+
+  it.each<[string, object, object, boolean]>([
+    ['the base repository', repo('owner/repo'), repo('owner/repo'), true],
+    ['the base repository in another case', repo('Owner/Repo'), repo('owner/repo'), true],
+    ['a fork', repo('outsider/repo'), repo('owner/repo'), false],
+    ['a deleted fork', {repo: null}, repo('owner/repo'), false],
+    ['a head that names none', {}, repo('owner/repo'), false],
+    ['neither side named', {}, {}, false]
+  ])('says whether the head is %s', (_name, head, base, same) => {
+    const pull_request = {number: 20, head: {ref: '12-fix', ...head}, base: {ref: 'main', ...base}};
+    expect(parsePullRequestLabeled({action: 'labeled', label: {name: 'ready'}, pull_request})?.sameRepository).toBe(same);
+    expect(parsePullRequestState({action: 'opened', pull_request})?.sameRepository).toBe(same);
   });
 });

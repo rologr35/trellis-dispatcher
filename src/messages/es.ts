@@ -28,6 +28,7 @@ export const es: Words = {
   noTarget: 'sin destino configurado, no se lanza',
   notRead: (run, reason) => `no se lanza ${run}, no se pudo leer el plan (${reason})`,
   holdWriteFailed: failures => `la retención no se pudo escribir en GitHub (${failures}); no se lanza`,
+  releaseFailed: failure => `sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque en GitHub (${failure}); se reintenta en el próximo tick`,
   closeFailed: (issue, pull, error) => `No se pudo cerrar #${issue} que la PR #${pull} declara: ${error}`,
   logFailed: (outcome, error) => `no se pudo escribir el registro (${outcome}): ${error}`,
   sessionLine: (url, routine, at) => `Sesión de Claude: ${url} (${routine}, ${at})`,

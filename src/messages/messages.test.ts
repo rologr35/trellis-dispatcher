@@ -150,6 +150,16 @@ describe('holdWriteFailed', () => {
   });
 });
 
+describe('releaseFailed', () => {
+  it('es', () => {
+    expect(es.releaseFailed({issue: 7}, 'removeLabel 500')).toBe(`#7: sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque en GitHub (removeLabel 500); se reintenta en el próximo tick\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.releaseFailed({issue: 7}, 'addLabel 500')).toBe(`#7: its dependencies closed, but the run label could not be moved on GitHub (addLabel 500); the next tick tries again\n${URL_7}`);
+  });
+});
+
 describe('closeFailed', () => {
   it('es', () => {
     expect(es.closeFailed(7, 9, 'close 500')).toBe(`No se pudo cerrar #7 que la PR #9 declara: close 500\n${URL_7}`);

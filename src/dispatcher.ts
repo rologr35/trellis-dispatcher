@@ -1,13 +1,13 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
-import {timingSafeEqual} from './signature';
+import {sha256Hex, timingSafeEqual} from './signature';
 import {HOUR_MS, MINUTE_MS} from './time';
 
 /**
@@ -217,6 +217,20 @@ export function decide(labeled: LabeledIssue, config: DispatcherConfig): Decisio
 }
 
 /**
+ * Decides what the run label asks for from the issue as just read: the label still on it, and then
+ * `decide` on what it is now. The one reading of a fresh read, for the first fire and its retry.
+ * @param read - The issue as GitHub answered it
+ * @param config - The labels and the routines
+ * @returns The routine to fire, or why nothing fires
+ */
+function decideRead(read: GithubIssue, config: DispatcherConfig): Decision {
+  const {run, classes} = config.labels;
+  const {labels} = read;
+  if(!labels.includes(run)) return {fire: false, reason: REASONS.takenOff(run)};
+  return decide({label: run, issue: read.number, open: read.open, assigned: read.assigned, labels, classes: classesOf(labels, classes), author: {login: read.author, association: read.authorAssociation}, sender: ''}, config);
+}
+
+/**
  * The repository webhook: verifies and routes a delivery.
  * @param request - The delivery
  * @param ctx - The context
@@ -267,7 +281,9 @@ async function fromIssue(payload: unknown, deliveryId: string, ctx: Ctx, hooks: 
 }
 
 /**
- * The run label on a claimed delivery: decided, braked, read, held, and fired when nothing stops it.
+ * The run label on a claimed delivery: decided, braked, read, decided again on the read, held, and
+ * fired when nothing stops it. The read is the newer truth: a delivery late, redelivered or already
+ * withdrawn fires nothing, and the class the issue carries now is the one fired.
  * @param labeled - The issue as the delivery carried it
  * @param deliveryId - The claimed delivery
  * @param ctx - The context
@@ -278,12 +294,20 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   const subject = {issue: labeled.issue};
   const decision = decide(labeled, ctx.config);
   if(!decision.fire) return skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx);
-  const {issueClass, routine} = decision;
+  const delivered = {...subject, issueClass: decision.issueClass};
   const braked = await hooks.brake?.(labeled, ctx) ?? null;
-  if(braked !== null) return skip(deliveryId, {...subject, issueClass, outcome: braked}, ctx);
-  if(!ctx.github) return skip(deliveryId, {...subject, issueClass, outcome: OUTCOME_NO_TOKEN}, ctx, ctx.messages.notRead(subject, OUTCOME_NO_TOKEN));
+  if(braked !== null) return skip(deliveryId, {...delivered, outcome: braked}, ctx);
+  if(!ctx.github) return skip(deliveryId, {...delivered, outcome: OUTCOME_NO_TOKEN}, ctx, ctx.messages.notRead(subject, OUTCOME_NO_TOKEN));
   const read = await readThread(ctx.github, labeled.issue);
-  if(!read.ok) return skip(deliveryId, {...subject, issueClass, outcome: read.reason}, ctx, ctx.messages.notRead(subject, read.reason));
+  if(!read.ok) return skip(deliveryId, {...delivered, outcome: read.reason}, ctx, ctx.messages.notRead(subject, read.reason));
+  const fresh = decideRead(read.thread.issue, ctx.config);
+  if(!fresh.fire) {
+    // A label already off decides nothing, so its row names no `issue`: with one it would end a
+    // dependency hold, such as the one whose own write took the label off.
+    if(fresh.reason === REASONS.takenOff(ctx.config.labels.run)) return skip(deliveryId, {outcome: fresh.reason, detail: `#${labeled.issue}`}, ctx, undefined, subject);
+    return skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx);
+  }
+  const {issueClass, routine} = fresh;
   const held = await holdOf(read.thread, {...ctx, github: ctx.github});
   if(held) return skip(deliveryId, {...subject, issueClass, outcome: held.outcome, detail: held.detail}, ctx);
   const hooked = await hooks.hold?.(read.thread, ctx) ?? null;
@@ -345,8 +369,8 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
 }
 
 /**
- * Closes an issue unless it is closed already: the one reading of a declared close, at the merge
- * and in its retry.
+ * Closes an issue unless it is closed already or is a pull request, which GitHub's own closing
+ * words never close: the one reading of a declared close, at the merge and in its retry.
  * @param github - The client
  * @param issue - The issue
  * @param read - The issue as already read, if it was
@@ -355,7 +379,7 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
 async function closeIfOpen(github: GithubClient, issue: number, read?: GithubResult<GithubIssue>): Promise<{ok: true; closed: boolean;} | {ok: false; failure: string; invalidCredential?: boolean;}> {
   const state = read ?? await github.issue(issue);
   if(!state.ok || !state.data) return {ok: false, failure: `issue ${failureOf(state)}`, invalidCredential: state.invalidCredential};
-  if(!state.data.open) return {ok: true, closed: false};
+  if(!state.data.open || state.data.pull) return {ok: true, closed: false};
   const closed = await github.close(issue);
   return closed.ok ? {ok: true, closed: true} : {ok: false, failure: `close ${failureOf(closed)}`, invalidCredential: closed.invalidCredential};
 }
@@ -380,11 +404,12 @@ async function sessionComment(subject: Subject, sessionUrl: string | undefined, 
  * @param event - The skip, without its kind
  * @param ctx - The context
  * @param alert - The alert to send first, if any
+ * @param subject - What an alert of a failed write names, when the row does not carry it
  * @returns 200 with the reason
  */
-async function skip(deliveryId: string, event: Omit<DispatchEvent, 'kind'>, ctx: Ctx, alert?: string): Promise<Response> {
+async function skip(deliveryId: string, event: Omit<DispatchEvent, 'kind'>, ctx: Ctx, alert?: string, subject?: Subject): Promise<Response> {
   const detail = alert === undefined ? event.detail : withNotifyFailure(event.detail, await notify(ctx, alert));
-  await record(deliveryId, {kind: 'skip', ...event, detail}, ctx);
+  await record(deliveryId, {kind: 'skip', ...event, detail}, ctx, subject);
   return new Response(`skipped: ${event.outcome}`);
 }
 
@@ -424,8 +449,8 @@ async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Prom
 }
 
 /**
- * A `pull_request` delivery: one from an issue branch, opened or labelled as configured, closes the
- * run of its issue; a merge closes the issues it declares, when configured; and the hook sees it.
+ * A `pull_request` delivery: one from an issue branch of this repository, never a fork's, opened or
+ * labelled as configured, closes the run of its issue; a merge closes the issues it declares, when configured; and the hook sees it.
  * @param payload - The delivery
  * @param deliveryId - Its id
  * @param ctx - The context
@@ -436,11 +461,11 @@ async function fromPullRequest(payload: unknown, deliveryId: string, ctx: Ctx, h
   const {pullRequest} = ctx.config;
   let response: Response | null = null;
   const labeled = parsePullRequestLabeled(payload);
-  if(labeled && pullRequest.closeOn.label !== undefined && labeled.label === pullRequest.closeOn.label) {
+  if(labeled?.sameRepository && pullRequest.closeOn.label !== undefined && labeled.label === pullRequest.closeOn.label) {
     response = await closePull(labeled.branch, labeled.pull, deliveryId, ctx);
   }
   const state = parsePullRequestState(payload);
-  if(state?.action === 'opened' && pullRequest.closeOn.opened) response = await closePull(state.branch, state.pull, deliveryId, ctx);
+  if(state?.action === 'opened' && state.sameRepository && pullRequest.closeOn.opened) response = await closePull(state.branch, state.pull, deliveryId, ctx);
   const merged = pullRequest.closeDeclared ? parseMergedChild(payload, pullRequest.issueBranch, ctx.config.repository) : null;
   if(merged?.merged) response = await closeDeclared(merged, deliveryId, ctx);
   if(state) await hooks.onPullRequest?.(state, ctx);
@@ -629,10 +654,10 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
 
 /**
  * Whether the mandate of a refused fire still stands: the issue read again and decided as a fresh
- * run label would be. The retry is withdrawn when `decide` refuses it now, when the run label came
- * off, or when the class it carries now fires another routine: that class's routine is fired by
+ * run label would be. The retry is withdrawn when `decideRead` refuses it now (the run label off,
+ * or what `decide` refuses), or when the class it carries now fires another routine: that class's routine is fired by
  * the person's own label change, never by a retry. A fire with no issue, no client, or a read that
- * fails stands: the label the person put still stands as far as the core knows. `decide` only:
+ * fails stands: the label the person put still stands as far as the core knows. That only:
  * the brake and the holds of a fresh label are not applied here.
  * @param fire - The refused fire
  * @param ctx - The context
@@ -642,10 +667,7 @@ async function mandateOf(fire: RejectedFire, ctx: Ctx): Promise<{withdrawn?: str
   if(fire.issue === undefined || !ctx.github) return {};
   const read = await ctx.github.issue(fire.issue);
   if(!read.ok || !read.data) return {tokenRefused: read.invalidCredential === true};
-  const {run, classes} = ctx.config.labels;
-  const {labels} = read.data;
-  if(!labels.includes(run)) return {withdrawn: REASONS.takenOff(run)};
-  const decision = decide({label: run, issue: fire.issue, open: read.data.open, assigned: read.data.assigned, labels, classes: classesOf(labels, classes), author: {login: read.data.author, association: read.data.authorAssociation}, sender: ''}, ctx.config);
+  const decision = decideRead(read.data, ctx.config);
   if(!decision.fire) return {withdrawn: decision.reason};
   return decision.routine === fire.routine ? {} : {withdrawn: REASONS.reclassed(decision.routine)};
 }
@@ -682,7 +704,7 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
     const closed = await closeIfOpen(github, issue, read);
     if(closed.ok) {
       await store.markRetried(failed.id);
-      await record(deliveryId, {kind: 'skip', ...row, outcome: REASONS.closed}, ctx);
+      await record(deliveryId, {kind: 'skip', ...row, outcome: read.data?.pull ? REASONS.pull : REASONS.closed}, ctx);
       return;
     }
     const {failure} = closed;
@@ -698,6 +720,9 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
 /**
  * Unblocks each issue held for a dependency whose dependencies all closed: at `start = label` it
  * puts the run label back, and otherwise, or when the issue is a person's to start, it alerts once.
+ * A hold that could not take the run label off is judged without it and released: the label is
+ * taken off first, so that putting it back is a delivery that fires as any other. A write of a
+ * release that fails is alerted once a day per issue, and the next tick finds the issue again.
  * @param ctx - The context
  * @param now - The tick's moment
  */
@@ -705,6 +730,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
   const {github, config} = ctx;
   if(!github) return;
   const {store} = ctx.deps;
+  const {run} = config.labels;
   let refused = false;
   await eachIsolated('labelUnblocked', await store.heldForDependency(), async issue => {
     if(refused) return;
@@ -722,22 +748,31 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
       await log({kind: 'skip', issue, outcome: thread.issue.pull ? REASONS.pull : REASONS.closed}, ctx);
       return;
     }
-    const verdict = dependencyVerdict(thread.issue, await openDependencies(thread, {...ctx, github}), config);
+    const waiting = await openDependencies(thread, {...ctx, github});
+    const kept = waiting.length === 0 && thread.issue.labels.includes(run) && await store.holdKeptLabel(issue);
+    const judged = kept ? {...thread.issue, labels: thread.issue.labels.filter(label => label !== run)} : thread.issue;
+    const verdict = dependencyVerdict(judged, waiting, config);
     if(verdict.act === 'none') return;
     const deliveryId = `${UNBLOCK_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
     if(!await store.claim(deliveryId)) return;
     const failed = (failure: string) => record(deliveryId, {kind: 'skip', ref: `${UNBLOCK_DELIVERY_PREFIX}#${issue}`, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
-    if(verdict.act === 'label' && config.start === 'label') {
-      const added = await github.addLabel(issue, config.labels.run);
-      if(!added.ok) {
-        await failed(`addLabel ${failureOf(added)}`);
-        if(added.invalidCredential) {
-          refused = true;
-          return invalidToken(ctx, now);
-        }
-        return;
+    const unwritten = async (call: string, result: GithubResult<null>) => {
+      const failure = `${call} ${failureOf(result)}`;
+      await failed(failure);
+      if(kept) await alertOnce(ctx, `${UNBLOCK_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.releaseFailed({issue}, failure));
+      if(result.invalidCredential) {
+        refused = true;
+        await invalidToken(ctx, now);
       }
-      await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: `labelled ${config.labels.run}`}, ctx);
+    };
+    if(kept) {
+      const removed = await github.removeLabel(issue, run);
+      if(!removed.ok && removed.status !== 404) return unwritten(REMOVE_LABEL_CALL, removed);
+    }
+    if(verdict.act === 'label' && config.start === 'label') {
+      const added = await github.addLabel(issue, run);
+      if(!added.ok) return unwritten('addLabel', added);
+      await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: `labelled ${run}`}, ctx);
       return;
     }
     const reason = verdict.act === 'human' ? verdict.reason : ctx.messages.personStarts;
@@ -822,7 +857,8 @@ function before(now: Date, ms: number): Date {
  */
 async function authorizedBody(request: Request, ctx: Ctx): Promise<Record<string, unknown> | Response> {
   const secret = ctx.env.FINISH_SECRET;
-  if(typeof secret !== 'string' || secret === '' || !timingSafeEqual(request.headers.get('Authorization') ?? '', `Bearer ${secret}`)) {
+  const sent = request.headers.get('Authorization') ?? '';
+  if(typeof secret !== 'string' || secret === '' || !timingSafeEqual(await sha256Hex(sent), await sha256Hex(`Bearer ${secret}`))) {
     return new Response('unauthorized', {status: 401});
   }
   let body: unknown;

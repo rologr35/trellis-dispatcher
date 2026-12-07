@@ -60,6 +60,8 @@ export interface LabeledPullRequest {
   label: string;
   pull: number;
   branch: string;
+  /** Whether the head branch is of the base repository; false for a fork, or when the delivery does not name both. */
+  sameRepository: boolean;
   sender: string;
 }
 
@@ -87,6 +89,8 @@ export interface PullRequestState {
   /** The head branch, empty when the delivery did not say. */
   branch: string;
   body: string;
+  /** Whether the head branch is of the base repository; false for a fork, or when the delivery does not name both. */
+  sameRepository: boolean;
 }
 
 interface UserPayload {
@@ -135,9 +139,15 @@ interface PullRequestEventPayload {
     merged?: unknown;
     merged_at?: unknown;
     body?: unknown;
-    head?: {ref?: unknown;};
-    base?: {ref?: unknown;};
+    head?: BranchPayload;
+    base?: BranchPayload;
   };
+}
+
+/** One side of a pull request; `repo` is null for a fork since deleted. */
+interface BranchPayload {
+  ref?: unknown;
+  repo?: {full_name?: unknown;} | null;
 }
 
 /** The deliveries that say what a pull request asks for now: it was written, or it ended. */
@@ -272,6 +282,7 @@ export function parsePullRequestLabeled(payload: unknown): LabeledPullRequest | 
     label: label.name,
     pull: pull.number,
     branch: pull.head.ref,
+    sameRepository: sameRepository(pull.head, pull.base),
     sender: loginOf(sender)
   };
 }
@@ -315,7 +326,8 @@ export function parsePullRequestState(payload: unknown): PullRequestState | null
     action: known,
     state: known === 'closed' ? (pull.merged === true ? 'merged' : 'closed') : 'open',
     branch: stringOf(pull.head?.ref),
-    body: stringOf(pull.body)
+    body: stringOf(pull.body),
+    sameRepository: sameRepository(pull.head, pull.base)
   };
 }
 
@@ -350,6 +362,18 @@ export function branchIssue(branch: string, issueBranch: RegExp): number | null 
  */
 export function labelNames(labels: unknown): string[] {
   return (Array.isArray(labels) ? labels : []).map(each => (each as {name?: unknown;} | null)?.name).filter((name): name is string => typeof name === 'string');
+}
+
+/**
+ * Whether the two sides of a pull request name one repository, in any case. A side that names none
+ * counts as another, the safe side.
+ * @param head - The head side
+ * @param base - The base side
+ * @returns Whether they do
+ */
+function sameRepository(head: BranchPayload | undefined, base: BranchPayload | undefined): boolean {
+  const name = stringOf(head?.repo?.full_name).toLowerCase();
+  return name !== '' && name === stringOf(base?.repo?.full_name).toLowerCase();
 }
 
 function authorOf(user: UserPayload | undefined, association: unknown): Author {
