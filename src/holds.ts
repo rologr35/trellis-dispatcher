@@ -132,7 +132,8 @@ async function write(thread: IssueThread, ctx: HoldContext, outcome: string, lab
   const results: [string, GithubResult<null>][] = [['removeLabel', await ctx.github.removeLabel(issue, ctx.config.labels.run)]];
   for(const label of labels) results.push(['addLabel', await ctx.github.addLabel(issue, label)]);
   results.push(['comment', await ctx.github.comment(issue, comment)]);
-  const failures = results.filter(([, result]) => !result.ok).map(([call, result]) => `${call} ${result.status} ${result.error ?? ''}`.trim());
+  // A 404 taking the run label off is a label somebody took off meanwhile: the hold stands.
+  const failures = results.filter(([call, result]) => !result.ok && !(call === 'removeLabel' && result.status === 404)).map(([call, result]) => `${call} ${result.status} ${result.error ?? ''}`.trim());
   if(failures.length === 0) return {outcome};
   for(const failure of failures) console.error(`holding #${issue} (${outcome}): ${failure}`);
   const alert = await ctx.notifier.send(ctx.messages.holdWriteFailed({issue}, failures));

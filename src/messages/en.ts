@@ -31,7 +31,7 @@ export const en: Words = {
   dependencyWait: (named, run, several) => `Waiting for ${named}: put ${run} back once ${several ? 'they close' : 'it closes'}`,
   gateHold: run => `The dispatcher does not fire ${run}: the plan names a hard gate, which never runs alone.`,
   emptyLine: '(empty line)',
-  gateHoldNext: 'A person does it in their session, or an amendment corrects the line to `Gates: none` if the plan touches none.',
+  gateHoldNext: 'A person does it in their session: every `Gates:` line of the plan and its amendments counts, so an amendment does not lift it.',
   planHold: run => `The dispatcher does not fire ${run}: the plan has no \`Gates:\` line.`,
   planHoldNext: (run, notReady) => `An amendment adds it, \`Gates: none\` or the gates it touches; then \`${notReady}\` comes off and \`${run}\` goes on.`,
   withdrawn: 'mandate withdrawn: the run stops at its next check; if it still opens a pull request, it is closed without merging'

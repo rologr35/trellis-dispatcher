@@ -197,7 +197,7 @@ describe('gateHold', () => {
       '- Gates: money',
       '- Gates: (línea vacía)',
       '',
-      'Lo hace una persona en su sesión, o una enmienda corrige la línea a `Gates: ninguno` si el plan no toca ninguno.'
+      'Lo hace una persona en su sesión: cada línea `Gates:` del plan y de sus enmiendas cuenta, así que una enmienda no la levanta.'
     ].join('\n'));
   });
 
@@ -207,7 +207,7 @@ describe('gateHold', () => {
       '',
       '- Gates: money',
       '',
-      'A person does it in their session, or an amendment corrects the line to `Gates: none` if the plan touches none.'
+      'A person does it in their session: every `Gates:` line of the plan and its amendments counts, so an amendment does not lift it.'
     ].join('\n'));
   });
 });

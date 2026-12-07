@@ -205,7 +205,8 @@ describe('the decision on a run label', () => {
     ['assigned', {assignees: [{login: 'bob'}]}, 'assigned'],
     ['no class', {labels: ['autonomy-run']}, 'no class label'],
     ['two classes', {labels: ['autonomy-run', 'S', 'M']}, 'more than one class label'],
-    ['the human label', {labels: ['autonomy-run', 'M', 'human']}, 'label human runs in a session, never alone']
+    ['the human label', {labels: ['autonomy-run', 'M', 'human']}, 'label human runs in a session, never alone'],
+    ['a not-ready label', {labels: ['autonomy-run', 'M', 'not-ready']}, 'carries not-ready']
   ])('skips %s', async (_name, fields, outcome) => {
     const h = harness();
     const response = await h.send('issues', labeled(fields));
@@ -441,6 +442,7 @@ describe('POST /runs/finish', () => {
     ['a ref too long', {...report, ref: 'x'.repeat(101)}],
     ['neither issue nor ref', {routine: 'run-m', outcome: 'pr'}],
     ['no routine', {...report, routine: ''}],
+    ['a routine too long', {...report, routine: 'r'.repeat(101)}],
     ['an unknown outcome', {...report, outcome: 'merged'}]
   ])('refuses %s with 400', async (_name, body) => {
     expect((await harness().post('/runs/finish', body)).status).toBe(400);
@@ -454,6 +456,13 @@ describe('POST /runs/finish', () => {
     expect(lastRow(h.store)).toMatchObject({kind: 'finish', issue: 7, routine: 'run-m', outcome: 'pr', session_url: SESSION, detail: 'x'.repeat(2000)});
     expect(h.notifier.sent.at(-1)).toContain('#7 run-m: pull request opened');
     expect(onFinish).toHaveBeenCalledWith(expect.objectContaining({issue: 7, routine: 'run-m', outcome: 'pr'}), expect.objectContaining({weight: 3}), expect.anything());
+  });
+
+  it('leaves out a session URL that is not a cloud session', async () => {
+    const h = harness();
+    await h.post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
+    expect(lastRow(h.store)?.session_url).toBeNull();
+    expect(h.notifier.sent[0]).not.toContain('evil');
   });
 
   it('does not alert again a fire GitHub already closed', async () => {

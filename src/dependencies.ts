@@ -34,21 +34,23 @@ export const REASONS = {
   assigned: 'assigned',
   noClass: 'no class label',
   manyClasses: 'more than one class label',
-  human: (label: string) => `label ${label} runs in a session, never alone`
+  human: (label: string) => `label ${label} runs in a session, never alone`,
+  carries: (label: string) => `carries ${label}`
 } as const;
 
 /** What the dispatcher does with an issue whose dependencies it just evaluated. */
 export type DependencyVerdict = {act: 'label';} | {act: 'human'; reason: string;} | {act: 'none'; reason: string;};
 
 /**
- * The line of a word, however the text wrote its label: bulleted, in bold, any case. The one
+ * The line of a word, however the text wrote its label: bulleted, in bold (`**Gates**:` or
+ * `**Gates:**`), any case. The one
  * reading of a labelled line of a plan: `Depends on:` here, `Gates:` in the holds.
  * @param word - The word of the locale, `Depends on`, `Depende de` or `Gates`
  * @returns The pattern, global and multiline, whose first group is what follows the colon
  */
 export function labelledLine(word: string): RegExp {
   const escaped = word.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll(' ', '[ \\t]+');
-  return new RegExp(`^[ \\t]*(?:[-*+][ \\t]*)?(?:\\*\\*)?${escaped}(?:\\*\\*)?[ \\t]*:(.*)$`, 'gim');
+  return new RegExp(`^[ \\t]*(?:[-*+][ \\t]*)?(?:\\*\\*)?${escaped}(?:\\*\\*)?[ \\t]*:(?:\\*\\*)?(.*)$`, 'gim');
 }
 
 /**
@@ -113,7 +115,7 @@ export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (numbe
   if(issue.assigned) return {act: 'none', reason: REASONS.assigned};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
   const held = notReady.find(label => issue.labels.includes(label));
-  if(held) return {act: 'none', reason: `carries ${held}`};
+  if(held) return {act: 'none', reason: REASONS.carries(held)};
   const carried = issue.labels.filter(label => classes.includes(label));
   if(carried.length !== 1) return {act: 'human', reason: carried.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   if(humanOnlyClasses.includes(carried[0])) return {act: 'human', reason: `class ${carried[0]} takes ${run} only from a person`};

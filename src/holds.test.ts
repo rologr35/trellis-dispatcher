@@ -85,6 +85,7 @@ describe('the gate hold', () => {
     const ctx = contextOf();
     expect(await holdOf(thread(PLAN), ctx)).toBeNull();
     expect(await holdOf(thread('- **Gates**: none'), ctx)).toBeNull();
+    expect(await holdOf(thread('- **Gates:** none'), ctx)).toBeNull();
     expect(ctx.github.calls).toEqual([]);
   });
 
@@ -160,6 +161,12 @@ describe('the dependency hold', () => {
 });
 
 describe('a hold that fails to write', () => {
+  it('does not count a run label already taken off as a failure', async () => {
+    const ctx = contextOf({issues: {7: {labels: ['M']}}});
+    expect(await holdOf(thread('Gates: money'), ctx)).toEqual({outcome: `${HOLD_GATE}money`});
+    expect(ctx.notifier.sent).toEqual([]);
+  });
+
   it('logs, alerts and still holds, with the failures in the detail', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const ctx = contextOf({failing: {removeLabel: 500, comment: 403}});

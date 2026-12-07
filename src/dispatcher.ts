@@ -148,6 +148,8 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
 export function decide(labeled: LabeledIssue, config: DispatcherConfig): Decision {
   if(!labeled.open) return {fire: false, reason: REASONS.closed};
   if(labeled.assigned) return {fire: false, reason: REASONS.assigned};
+  const notReady = config.labels.notReady.find(label => labeled.labels.includes(label));
+  if(notReady) return {fire: false, reason: REASONS.carries(notReady)};
   if(labeled.classes.length !== 1) {
     return {fire: false, issueClass: labeled.classes.join(',') || undefined, reason: labeled.classes.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   }
@@ -418,14 +420,14 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   if(issue !== undefined && !positiveInteger(issue)) return badRequest('issue must be a positive integer');
   if(ref !== undefined && !shortString(ref, 100)) return badRequest('ref must be a short string');
   if(issue === undefined && ref === undefined) return badRequest('issue or ref is required');
-  if(typeof routine !== 'string' || routine === '') return badRequest('routine is required');
+  if(!shortString(routine, 100)) return badRequest('routine must be a short string');
   if(typeof outcome !== 'string' || !(FINISH_OUTCOMES as readonly string[]).includes(outcome)) return badRequest(`outcome must be one of ${FINISH_OUTCOMES.join(', ')}`);
   const report: FinishReport = {
     issue: issue as number | undefined,
     ref: ref as string | undefined,
     routine,
     outcome,
-    sessionUrl: typeof sessionUrl === 'string' ? sessionUrl : undefined,
+    sessionUrl: cloudSession(sessionUrl),
     detail: typeof detail === 'string' ? detail.slice(0, FINISH_DETAIL_LENGTH) : undefined
   };
   const {open, closed} = await ctx.deps.store.fireStatus({routines: [routine], issue: report.issue, refs: report.ref === undefined ? undefined : [report.ref]});
@@ -455,7 +457,7 @@ async function handleWaiting(request: Request, ctx: Ctx): Promise<Response> {
     branch: branch as string | undefined,
     type,
     message: message.trim(),
-    sessionUrl: typeof sessionUrl === 'string' && SESSION_URL.test(sessionUrl) ? sessionUrl : undefined
+    sessionUrl: cloudSession(sessionUrl)
   }));
   if(!alert.ok) return new Response(alert.error ?? 'alert failed', {status: 502});
   return new Response('sent');
@@ -528,11 +530,20 @@ function firstLines(lines: readonly string[]): string {
   return lines.map(line => line.trim()).filter(Boolean).slice(0, COMMENT_DETAIL_LINES).join(' ').slice(0, COMMENT_DETAIL_LENGTH);
 }
 
+/**
+ * A session URL a run sent, when it is a cloud session's; any other is left out of the alert and the row.
+ * @param value - What the body carried
+ * @returns The URL, or undefined
+ */
+function cloudSession(value: unknown): string | undefined {
+  return typeof value === 'string' && SESSION_URL.test(value) ? value : undefined;
+}
+
 function positiveInteger(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
-function shortString(value: unknown, max: number): boolean {
+function shortString(value: unknown, max: number): value is string {
   return typeof value === 'string' && value !== '' && value.length <= max;
 }
 
