@@ -1,6 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED} from './dispatcher';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WITHDRAWN} from './dispatcher';
 import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {messages} from './messages';
@@ -315,8 +315,9 @@ describe('the fire', () => {
       if(delivery.startsWith(INVALID_TOKEN_DELIVERY_PREFIX)) throw new Error('d1 down');
       return claim(delivery);
     });
-    await h.send('issues', labeled()).catch(() => undefined);
+    expect((await h.send('issues', labeled())).status).toBe(200);
     expect(h.store.rows.find(row => row.kind === 'fire')?.outcome).toBe(OUTCOME_FIRED);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('d1 down'));
   });
 
   it('alerts the token once when GitHub refuses the session comment for it', async () => {
@@ -792,9 +793,34 @@ describe('scheduled: retryRejected', () => {
     await h.tick();
     await h.tick();
     expect(fires(h.fetch)).toHaveLength(1);
-    expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'skip', issue: 7, outcome: 'withdrawn'});
+    expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'skip', issue: null, outcome: OUTCOME_WITHDRAWN, detail: expect.stringMatching(/^#7: /)});
     expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
     expect(h.notifier.sent).toEqual([]);
+  });
+
+  it('leaves the dependency hold of the issue it withdraws a retry of', async () => {
+    const issues: NonNullable<FakeGithubData['issues']> = {7: {body: `Depends on: #3\n\n${PLAN}`, authorAssociation: 'OWNER', labels: ['M']}, 3: {open: true}};
+    const h = harness({github: {issues}});
+    await h.store.claim('d-1');
+    await h.store.complete('d-1', {kind: 'fire', issue: 7, issueClass: 'M', routine: 'run-m', outcome: OUTCOME_REJECTED, fireText: '#7'});
+    await h.store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`});
+    await h.tick();
+    expect(lastRow(h.store)?.outcome).toBe(OUTCOME_WITHDRAWN);
+    expect(await h.store.heldForDependency()).toEqual([7]);
+  });
+
+  it('retries the routine of the class the issue carries now, and withdraws one with no class', async () => {
+    const {h} = await refused();
+    h.deps.fetch = recordingFetch(fireFixtures());
+    await h.github.removeLabel(7, 'M');
+    await h.github.addLabel(7, 'S');
+    await h.tick();
+    expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>).map(each => each.url)).toEqual(['https://fire.example/run-s/alice']);
+    expect(lastRow(h.store)).toMatchObject({kind: 'fire', routine: 'run-s', class: 'S', outcome: OUTCOME_FIRED});
+    const other = await refused();
+    await other.h.github.removeLabel(7, 'M');
+    await other.h.tick();
+    expect(lastRow(other.h.store)).toMatchObject({outcome: OUTCOME_WITHDRAWN, detail: '#7: no class label'});
   });
 
   it('goes on to the next fire when one throws', async () => {
@@ -926,6 +952,15 @@ describe('scheduled: labelUnblocked', () => {
     expect(h.notifier.sent).toEqual([messages(h.config).unblocked({issue: 7}, 'The thing', 'class L takes autonomy-run only from a person')]);
   });
 
+  it('ends the hold of a number that is a pull request, with no alert', async () => {
+    const h = harness({config: {start: 'label'}, github: {issues: {9: {pull: true, labels: ['M']}}}});
+    await h.store.append({kind: 'skip', issue: 9, outcome: `${HOLD_WAITING}#3`});
+    await h.tick();
+    expect(await h.store.heldForDependency()).toEqual([]);
+    expect(lastRow(h.store)).toMatchObject({issue: 9, outcome: 'a pull request'});
+    expect(h.notifier.sent).toEqual([]);
+  });
+
   it('ends the hold of an issue closed meanwhile, with no alert', async () => {
     const {h} = await held('label');
     await h.github.close(7);
@@ -978,7 +1013,7 @@ describe('scheduled: no token', () => {
     h.deps.fetch = recordingFetch(fireFixtures());
     await h.tick();
     expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>)).toHaveLength(1);
-    expect(errors).toHaveBeenCalledWith(expect.stringContaining('no github token'));
+    expect(errors.mock.calls.filter((call: unknown[]) => String(call[0]).includes('no github token'))).toHaveLength(1);
   });
 });
 

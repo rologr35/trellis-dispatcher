@@ -1,6 +1,6 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
 import {branchIssue, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
@@ -179,6 +179,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     },
     async scheduled(env, deps, now) {
       const ctx = contextOf(env, deps);
+      if(!ctx.github) console.error('scheduled: no github token, so retryDeclaredCloses and labelUnblocked do nothing');
       for(const pass of passes) {
         try {
           await pass.run(ctx, now);
@@ -590,15 +591,17 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
       return;
     }
     const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
-    const row = {issue: fire.issue, ref: fire.ref, issueClass: fire.issueClass, routine: fire.routine, actor: fire.actor};
-    const dropped = await withdrawn(fire.issue, ctx, now);
+    const mandate = await mandateOf(fire, ctx);
     if(!await store.claim(deliveryId)) return;
-    if(dropped !== null) {
-      await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_WITHDRAWN, detail: dropped}, ctx);
+    if('withdrawn' in mandate) {
+      // No `issue` on this row: it does not decide the run label, so it must not end a dependency hold.
+      await record(deliveryId, {kind: 'skip', ref: fire.ref, routine: fire.routine, actor: fire.actor, outcome: OUTCOME_WITHDRAWN, detail: `${fire.issue === undefined ? '' : `#${fire.issue}: `}${mandate.withdrawn}`}, ctx);
       await store.markAlerted(fire.id);
       return;
     }
-    const target = ctx.config.targets(fire.routine, fire.actor, ctx.env);
+    const {routine, issueClass} = mandate;
+    const row = {issue: fire.issue, ref: fire.ref, issueClass, routine, actor: fire.actor};
+    const target = ctx.config.targets(routine, fire.actor, ctx.env);
     if(target === null) {
       await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_NO_TARGET}, ctx);
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, OUTCOME_NO_TARGET));
@@ -606,57 +609,50 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
     }
     const result = await fireRoutine(target, fire.fireText, ctx.deps.fetch);
     const refusal = result.ok ? undefined : failureOf(result);
-    const comment = result.ok ? await sessionComment(retried, result.sessionUrl, fire.routine, ctx) : {};
+    const comment = result.ok ? await sessionComment(retried, result.sessionUrl, routine, ctx) : {};
     await record(deliveryId, {kind: 'fire', ...row, sessionUrl: result.sessionUrl, outcome: result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED, detail: refusal ?? comment.failure, fireText: fire.fireText}, ctx);
-    if(comment.invalidCredential) await invalidToken(ctx, now);
     if(result.ok) {
       await store.markRetried(fire.id);
-      await notify(ctx, ctx.messages.retryAccepted(retried, attempt, result.sessionUrl));
+      await notify(ctx, ctx.messages.retryAccepted({...retried, routine}, attempt, result.sessionUrl));
     } else if(attempt >= maxRetries) {
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${attempt}/${maxRetries})`));
     }
+    if(comment.invalidCredential || mandate.tokenRefused) await invalidToken(ctx, now);
   });
 }
 
 /**
- * Why the mandate of a refused fire on an issue no longer stands: the issue closed, the run label
- * came off, or what `decide` refuses on a fresh label (assigned, a not-ready label, the human
- * label). A read that fails withdraws nothing, since the label the person put still stands as far
- * as the core knows; one refused for the token alerts it.
- * @param issue - The fire's issue, if it has one
+ * What the mandate of a refused fire stands for now: the issue read again and decided as a fresh
+ * run label would be, so a retry never fires what `decide` would refuse, and fires the routine of
+ * the class the issue carries now. The run label taken off withdraws it too. A fire with no issue,
+ * no client, or a read that fails keeps its routine: the label the person put still stands as far
+ * as the core knows.
+ * @param fire - The refused fire
  * @param ctx - The context
- * @param now - The tick's moment
- * @returns The reason the retry is dropped, or null
+ * @returns The routine and class to retry, flagged when GitHub refused the token, or why the retry is withdrawn
  */
-async function withdrawn(issue: number | undefined, ctx: Ctx, now: Date): Promise<string | null> {
-  if(issue === undefined || !ctx.github) return null;
-  const read = await ctx.github.issue(issue);
-  if(!read.ok || !read.data) {
-    if(read.invalidCredential) await invalidToken(ctx, now);
-    return null;
-  }
+async function mandateOf(fire: RejectedFire, ctx: Ctx): Promise<{routine: string; issueClass?: string; tokenRefused?: boolean;} | {withdrawn: string;}> {
+  const kept = {routine: fire.routine, issueClass: fire.issueClass};
+  if(fire.issue === undefined || !ctx.github) return kept;
+  const read = await ctx.github.issue(fire.issue);
+  if(!read.ok || !read.data) return read.invalidCredential ? {...kept, tokenRefused: true} : kept;
+  const {run, classes} = ctx.config.labels;
   const {labels} = read.data;
-  const {run, human} = ctx.config.labels;
-  if(!read.data.open) return REASONS.closed;
-  if(!labels.includes(run)) return `${run} taken off`;
-  if(read.data.assigned) return REASONS.assigned;
-  const notReady = notReadyLabel(labels, ctx.config);
-  if(notReady) return REASONS.carries(notReady);
-  return labels.includes(human) ? REASONS.human(human) : null;
+  if(!labels.includes(run)) return {withdrawn: REASONS.takenOff(run)};
+  const decision = decide({label: run, issue: fire.issue, open: read.data.open, assigned: read.data.assigned, labels, classes: labels.filter(label => classes.includes(label)), author: {login: read.data.author, association: read.data.authorAssociation}, sender: ''}, ctx.config);
+  return decision.fire ? {routine: decision.routine, issueClass: decision.issueClass} : {withdrawn: decision.reason};
 }
 
 /**
  * Closes again each issue a merged pull request declares and whose close failed, reading it first
- * so a failed read spends no attempt; gives up, alerted once, at `timings.maxRetries`.
+ * so a read refused for the token spends no attempt (any other failed read spends one, so an issue
+ * gone for good is given up); gives up, alerted once, at `timings.maxRetries`.
  * @param ctx - The context
  * @param now - The tick's moment
  */
 async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
   const {github} = ctx;
-  if(!github) {
-    console.error('retryDeclaredCloses: no github token');
-    return;
-  }
+  if(!github) return;
   const {store} = ctx.deps;
   const {maxRetries, retryWindowHours} = ctx.config.timings;
   let refused = false;
@@ -700,10 +696,7 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
  */
 async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
   const {github, config} = ctx;
-  if(!github) {
-    console.error('labelUnblocked: no github token');
-    return;
-  }
+  if(!github) return;
   const {store} = ctx.deps;
   let refused = false;
   await eachIsolated('labelUnblocked', await store.heldForDependency(), async issue => {
@@ -718,8 +711,8 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
       return;
     }
     const {thread} = read;
-    if(!thread.issue.open) {
-      await log({kind: 'skip', issue, outcome: REASONS.closed}, ctx);
+    if(!thread.issue.open || thread.issue.pull) {
+      await log({kind: 'skip', issue, outcome: thread.issue.pull ? REASONS.pull : REASONS.closed}, ctx);
       return;
     }
     const verdict = dependencyVerdict(thread.issue, await openDependencies(thread, {...ctx, github}), config);
@@ -748,12 +741,17 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
 }
 
 /**
- * Alerts that GitHub refused the token, at most once a day.
+ * Alerts that GitHub refused the token, at most once a day. It never throws: it runs after the
+ * work it reports on, which a failure of the alert must not undo.
  * @param ctx - The context
  * @param now - The tick's moment
  */
 async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
-  await alertOnce(ctx, `${INVALID_TOKEN_DELIVERY_PREFIX}${now.toISOString().slice(0, 10)}`, ctx.messages.invalidToken());
+  try {
+    await alertOnce(ctx, `${INVALID_TOKEN_DELIVERY_PREFIX}${now.toISOString().slice(0, 10)}`, ctx.messages.invalidToken());
+  } catch(err) {
+    console.error(`alert of the refused token failed: ${String(err)}`);
+  }
 }
 
 /**

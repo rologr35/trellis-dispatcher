@@ -35,7 +35,9 @@ export const REASONS = {
   noClass: 'no class label',
   manyClasses: 'more than one class label',
   human: (label: string) => `label ${label} runs in a session, never alone`,
-  carries: (label: string) => `carries ${label}`
+  carries: (label: string) => `carries ${label}`,
+  pull: 'a pull request',
+  takenOff: (label: string) => `${label} taken off`
 } as const;
 
 /**
@@ -121,7 +123,7 @@ export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (numbe
     return {act: 'none', reason: `${HOLD_WAITING}${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
   }
   if(!issue.open) return {act: 'none', reason: REASONS.closed};
-  if(issue.pull) return {act: 'none', reason: 'a pull request'};
+  if(issue.pull) return {act: 'none', reason: REASONS.pull};
   if(issue.assigned) return {act: 'none', reason: REASONS.assigned};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
   const held = notReadyLabel(issue.labels, config);

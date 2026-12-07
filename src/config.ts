@@ -57,6 +57,10 @@ export interface DispatcherConfig {
     closeDeclared: boolean;
   };
   sessionComment: boolean;
+  /**
+   * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
+   * every retry, and one tick for its give-up alert, must fit in the window.
+   */
   timings: {
     unclosedAfterHours: number;
     cronMinutes: number;
