@@ -45,6 +45,17 @@ describe('FakeGithub', () => {
     expect((await github.removeLabel(7, 'autonomy-run')).ok).toBe(true);
   });
 
+  it('reads an issue added to its data after it was built, and keeps a close', async () => {
+    const data: {issues: Record<number, {labels?: string[];}>;} = {issues: {}};
+    const github = new FakeGithub(data);
+    data.issues[8] = {labels: ['autonomy-run']};
+    expect((await github.issue(8)).data?.labels).toEqual(['autonomy-run']);
+    expect((await github.removeLabel(8, 'autonomy-run')).ok).toBe(true);
+    expect((await github.issue(8)).data?.labels).toEqual([]);
+    await github.close(8);
+    expect((await github.issue(8)).data?.open).toBe(false);
+  });
+
   it('flags the object form of a 401 or 403 unless told otherwise', async () => {
     const github = new FakeGithub({failing: {comment: {status: 403}}});
     expect((await github.comment(1, 'x')).invalidCredential).toBe(true);

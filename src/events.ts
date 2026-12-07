@@ -143,16 +143,28 @@ export interface EventStore {
    */
   fireStatus(query: FireQuery): Promise<FireStatus>;
   /**
-   * The refused fires since `cutoff` that the retry pass may send again, oldest first.
+   * The refused fires since `cutoff` that the retry pass may send again, oldest first. A later
+   * fire of the same routine and subject that is pending, a refused fire claimed again, hides
+   * them until it is decided or `expireStalePending` turns it back.
    * @param cutoff - The earliest moment a fire may have been refused
    * @returns The fires, each with its count of retries
    */
   rejectedFires(cutoff: Date): Promise<RejectedFire[]>;
   /**
-   * Marks a refused fire as retried.
+   * Marks a refused fire as retried. A row no longer rejected, such as one claimed again
+   * meanwhile, is left as it is.
    * @param id - The row
    */
   markRetried(id: number): Promise<void>;
+  /**
+   * Turns the claims still pending from before `cutoff` back to rejected: a delivery whose Worker
+   * died before `complete` is then claimable again, and a refused fire claimed again and never
+   * decided is listed by `rejectedFires` again and stops hiding the older ones. Run by the sweep
+   * before `retryRejected`.
+   * @param cutoff - The moment before which a pending claim is stale
+   * @returns How many claims it turned back
+   */
+  expireStalePending(cutoff: Date): Promise<number>;
   /**
    * What became of a delivery.
    * @param deliveryId - The delivery
@@ -350,7 +362,12 @@ export class D1EventStore implements EventStore {
   }
 
   async markRetried(id: number): Promise<void> {
-    await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_RETRIED}' WHERE id = ?`).bind(id).run();
+    await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_RETRIED}' WHERE id = ? AND outcome = '${OUTCOME_REJECTED}'`).bind(id).run();
+  }
+
+  async expireStalePending(cutoff: Date): Promise<number> {
+    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_REJECTED}' WHERE outcome = '${OUTCOME_PENDING}' AND created_at < ?`).bind(cutoff.toISOString()).run();
+    return result.meta.changes;
   }
 
   async outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined> {

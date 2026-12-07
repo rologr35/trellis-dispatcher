@@ -114,7 +114,14 @@ export class MemoryEventStore implements EventStore {
 
   async markRetried(id: number): Promise<void> {
     const row = this.rows.find(each => each.id === id);
-    if(row) row.outcome = OUTCOME_RETRIED;
+    if(row?.outcome === OUTCOME_REJECTED) row.outcome = OUTCOME_RETRIED;
+  }
+
+  async expireStalePending(cutoff: Date): Promise<number> {
+    const limit = cutoff.toISOString();
+    const stale = this.rows.filter(row => row.outcome === OUTCOME_PENDING && row.created_at < limit);
+    for(const row of stale) row.outcome = OUTCOME_REJECTED;
+    return stale.length;
   }
 
   async outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined> {
@@ -184,9 +191,11 @@ export interface GithubCall {
 export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
 
 /**
- * What the fake GitHub client answers. A read of an issue it does not hold answers a 404, and of
- * comments or a search, nothing; a write succeeds, except taking off a label an issue it holds
- * does not carry, which answers a 404 as GitHub does.
+ * What the fake GitHub client answers, read at each call, so a suite may add to it after building
+ * the fake. A read of an issue it does not hold answers a 404, and of comments or a search,
+ * nothing; a write succeeds, except taking off a label an issue it holds does not carry (an issue
+ * given without `labels` carries none), which answers a 404 as GitHub does. Labels added or taken
+ * off, and a close, show in the issue read afterwards.
  */
 export interface FakeGithubData {
   issues?: Record<number, Partial<GithubIssue>>;
@@ -228,8 +237,11 @@ export class FakeGithub implements GithubClient {
 
   readonly #data: FakeGithubData;
 
-  /** The labels of each issue it holds, as `addLabel` and `removeLabel` leave them. */
+  /** The labels of each issue it holds once a call read them, as `addLabel` and `removeLabel` leave them. */
   readonly #labels = new Map<number, string[]>();
+
+  /** The issues `close` closed. */
+  readonly #closed = new Set<number>();
 
   /**
    * A client over some data.
@@ -237,13 +249,12 @@ export class FakeGithub implements GithubClient {
    */
   constructor(data: FakeGithubData = {}) {
     this.#data = data;
-    for(const [issue, fields] of Object.entries(data.issues ?? {})) this.#labels.set(Number(issue), [...fields.labels ?? []]);
   }
 
   async issue(issue: number): Promise<GithubResult<GithubIssue>> {
     return this.#answer('issue', [issue], () => {
       const found = this.#data.issues?.[issue];
-      return found ? githubIssue({number: issue, ...found, labels: [...this.#labels.get(issue) ?? []]}) : undefined;
+      return found ? this.#held(issue, found) : undefined;
     });
   }
 
@@ -252,7 +263,10 @@ export class FakeGithub implements GithubClient {
   }
 
   async close(issue: number, reason: 'completed' | 'not_planned' = 'completed'): Promise<GithubResult<GithubIssue>> {
-    return this.#answer('close', [issue, reason], () => githubIssue({number: issue, ...this.#data.issues?.[issue], labels: [...this.#labels.get(issue) ?? []], open: false}));
+    return this.#answer('close', [issue, reason], () => {
+      this.#closed.add(issue);
+      return this.#held(issue, this.#data.issues?.[issue] ?? {});
+    });
   }
 
   async comment(issue: number, body: string): Promise<GithubResult<null>> {
@@ -261,7 +275,7 @@ export class FakeGithub implements GithubClient {
 
   async addLabel(issue: number, label: string): Promise<GithubResult<null>> {
     return this.#answer('addLabel', [issue, label], () => {
-      const labels = this.#labels.get(issue);
+      const labels = this.#labelsOf(issue);
       if(labels && !labels.includes(label)) labels.push(label);
       return null;
     });
@@ -269,7 +283,7 @@ export class FakeGithub implements GithubClient {
 
   async removeLabel(issue: number, label: string): Promise<GithubResult<null>> {
     return this.#answer('removeLabel', [issue, label], () => {
-      const labels = this.#labels.get(issue);
+      const labels = this.#labelsOf(issue);
       if(!labels) return null;
       const at = labels.indexOf(label);
       if(at === -1) return undefined;
@@ -280,6 +294,31 @@ export class FakeGithub implements GithubClient {
 
   async search(query: string, pages = 1): Promise<GithubResult<GithubIssue[]>> {
     return this.#answer('search', [query, pages], () => (this.#data.search ?? []).map(each => githubIssue(each)));
+  }
+
+  /**
+   * An issue as it stands now: its data, its labels as the calls left them, closed if `close` closed it.
+   * @param issue - The issue number
+   * @param fields - Its data
+   * @returns The issue
+   */
+  #held(issue: number, fields: Partial<GithubIssue>): GithubIssue {
+    return githubIssue({number: issue, ...fields, labels: [...this.#labelsOf(issue) ?? fields.labels ?? []], ...this.#closed.has(issue) ? {open: false} : {}});
+  }
+
+  /**
+   * The labels of an issue it holds, read from its data at the first call that needs them.
+   * @param issue - The issue number
+   * @returns The live list, or undefined for an issue it does not hold
+   */
+  #labelsOf(issue: number): string[] | undefined {
+    const known = this.#labels.get(issue);
+    if(known) return known;
+    const fields = this.#data.issues?.[issue];
+    if(!fields) return undefined;
+    const labels = [...fields.labels ?? []];
+    this.#labels.set(issue, labels);
+    return labels;
   }
 
   /**

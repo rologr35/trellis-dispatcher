@@ -273,6 +273,28 @@ describe.each(STORES)('%s', (_name, open) => {
       expect((await rows())[0].outcome).toBe(OUTCOME_RETRIED);
       expect(await store.rejectedFires(EARLIER())).toEqual([]);
     });
+
+    it('leaves a row that is no longer rejected, such as one claimed again', async () => {
+      const id = await refused('d-1');
+      await store.claim('d-1');
+      await store.markRetried(id);
+      expect((await rows())[0].outcome).toBe(OUTCOME_PENDING);
+    });
+  });
+
+  describe('expireStalePending', () => {
+    it('turns a stale pending claim back to rejected, listed and claimable again, and leaves a recent one', async () => {
+      await refused('d-1');
+      await store.claim('d-1');
+      await store.claim('d-2');
+      expect(await store.expireStalePending(EARLIER())).toBe(0);
+      expect((await rows()).map(row => row.outcome)).toEqual([OUTCOME_PENDING, OUTCOME_PENDING]);
+      expect(await store.expireStalePending(LATER())).toBe(2);
+      expect((await rows()).map(row => row.outcome)).toEqual([OUTCOME_REJECTED, OUTCOME_REJECTED]);
+      expect((await store.rejectedFires(EARLIER())).map(each => each.fireText)).toEqual(['#7']);
+      expect(await store.claim('d-1')).toBe(true);
+      expect(await store.claim('d-2')).toBe(true);
+    });
   });
 
   describe('outcomeOf', () => {
