@@ -160,7 +160,7 @@ When the hold could not take the run label off (GitHub failed, other than with a
 2. `sweepUnclosed`: alerts once for each fire with no close after `timings.unclosedAfterHours`. `hooks.onUnclosed(fire, ctx)` is asked first; when it answers true, the hook has dealt with the fire and the core sends nothing.
 3. `retryRejected`: fires each refused fire again, with the routine of the person who labelled the issue, while the issue still asks for it. After `timings.maxRetries` attempts, it gives up and alerts once.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
-5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says.
+5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
 
 Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
 
