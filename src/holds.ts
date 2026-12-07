@@ -96,7 +96,7 @@ function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | 
  */
 function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | null {
   const words = vocabulary(config.locale);
-  const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => match[1].trim()));
+  const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => unemphasized(match[1])));
   if(values.length === 0) return null;
   return values.filter(value => !words.noGates.test(value));
 }
@@ -139,6 +139,15 @@ async function write(thread: IssueThread, ctx: HoldContext, outcome: string, lab
   const alert = await ctx.notifier.send(ctx.messages.holdWriteFailed({issue}, failures));
   if(!alert.ok) console.error(`alert of the hold of #${issue} failed: ${alert.error ?? 'unknown'}`);
   return {outcome, detail: withNotifyFailure(failures.join('; '), alert)};
+}
+
+/**
+ * A value as written, without the emphasis around it: `**none**` and `_none_` read as `none`.
+ * @param value - What follows the colon
+ * @returns The value, trimmed
+ */
+function unemphasized(value: string): string {
+  return value.trim().replace(/^[*_]+|[*_]+$/g, '').trim();
 }
 
 /**

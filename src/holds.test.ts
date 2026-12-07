@@ -86,6 +86,8 @@ describe('the gate hold', () => {
     expect(await holdOf(thread(PLAN), ctx)).toBeNull();
     expect(await holdOf(thread('- **Gates**: none'), ctx)).toBeNull();
     expect(await holdOf(thread('- **Gates:** none'), ctx)).toBeNull();
+    expect(await holdOf(thread('- **Gates:** **none**'), ctx)).toBeNull();
+    expect(await holdOf(thread('Gates: _none_'), ctx)).toBeNull();
     expect(ctx.github.calls).toEqual([]);
   });
 

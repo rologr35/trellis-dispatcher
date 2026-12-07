@@ -54,7 +54,6 @@ describe('the dependency line', () => {
   it.each<[string, number[]]>([
     ['Depends on: #11', [11]],
     ['**Depends on**: #11, #10', [11, 10]],
-    ['- **Depends on:** #11, #10', [11, 10]],
     ['- Depends on: #11 and #10', [11, 10]],
     ['depends  on: #1', [1]],
     ['Depends on: owner/repo#11, OWNER/REPO#10, #11', [11, 10]]

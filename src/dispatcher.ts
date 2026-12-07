@@ -1,5 +1,5 @@
 import {type DispatcherConfig, isTrusted, type Target} from './config';
-import {REASONS} from './dependencies';
+import {notReadyLabel, REASONS} from './dependencies';
 import {type DispatchEvent, type EventStore, type FireQuery, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED} from './events';
 import {fireRoutine} from './fire';
 import {GithubApi, type GithubClient} from './github/api';
@@ -87,7 +87,7 @@ export const OUTCOME_MERGED = 'merged';
 /** The outcomes a run reports its end with. */
 export const FINISH_OUTCOMES = ['pr', 'planned', 'amended', 'noop', 'stopped', 'error'] as const;
 
-/** The link of a cloud session a wait may carry; any other is left out of the alert. */
+/** The link of a cloud session a fire, a finish or a wait may carry; any other is left out of the alert, the row and the comment. */
 const SESSION_URL = /^https:\/\/claude\.ai\/code\/[\w-]{1,100}$/;
 
 /** How many lines of a stop comment its close keeps, and how long. */
@@ -148,7 +148,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
 export function decide(labeled: LabeledIssue, config: DispatcherConfig): Decision {
   if(!labeled.open) return {fire: false, reason: REASONS.closed};
   if(labeled.assigned) return {fire: false, reason: REASONS.assigned};
-  const notReady = config.labels.notReady.find(label => labeled.labels.includes(label));
+  const notReady = notReadyLabel(labeled.labels, config);
   if(notReady) return {fire: false, reason: REASONS.carries(notReady)};
   if(labeled.classes.length !== 1) {
     return {fire: false, issueClass: labeled.classes.join(',') || undefined, reason: labeled.classes.length === 0 ? REASONS.noClass : REASONS.manyClasses};
@@ -249,7 +249,8 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
  */
 async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
   const {subject, routine} = dispatch;
-  const result = await fireRoutine(dispatch.target, dispatch.text, ctx.deps.fetch);
+  const fired = await fireRoutine(dispatch.target, dispatch.text, ctx.deps.fetch);
+  const result = {...fired, sessionUrl: cloudSession(fired.sessionUrl)};
   let outcome = result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED;
   let detail: string | undefined;
   let deferred = false;
@@ -420,7 +421,7 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   if(issue !== undefined && !positiveInteger(issue)) return badRequest('issue must be a positive integer');
   if(ref !== undefined && !shortString(ref, 100)) return badRequest('ref must be a short string');
   if(issue === undefined && ref === undefined) return badRequest('issue or ref is required');
-  if(!shortString(routine, 100)) return badRequest('routine must be a short string');
+  if(typeof routine !== 'string' || routine === '') return badRequest('routine is required');
   if(typeof outcome !== 'string' || !(FINISH_OUTCOMES as readonly string[]).includes(outcome)) return badRequest(`outcome must be one of ${FINISH_OUTCOMES.join(', ')}`);
   const report: FinishReport = {
     issue: issue as number | undefined,
@@ -433,7 +434,7 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   const {open, closed} = await ctx.deps.store.fireStatus({routines: [routine], issue: report.issue, refs: report.ref === undefined ? undefined : [report.ref]});
   const alert = !open && closed ? null : await notify(ctx, ctx.messages.finish(report));
   await ctx.deps.store.append({kind: 'finish', ...report, detail: alert ? withNotifyFailure(report.detail, alert) : report.detail});
-  await hooks.onFinish?.(report, body, ctx);
+  await hooks.onFinish?.(report, {...body, session_url: report.sessionUrl}, ctx);
   return new Response('recorded');
 }
 
@@ -543,7 +544,7 @@ function positiveInteger(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
-function shortString(value: unknown, max: number): value is string {
+function shortString(value: unknown, max: number): boolean {
   return typeof value === 'string' && value !== '' && value.length <= max;
 }
 

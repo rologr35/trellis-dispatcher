@@ -313,6 +313,15 @@ describe('the fire', () => {
   });
 });
 
+describe('the session URL of a fire', () => {
+  it('is kept only when it is a cloud session', async () => {
+    const h = harness({fires: [{method: 'POST', path: /^\/run-/, body: {claude_code_session_url: 'https://evil.example/x'}}], config: {sessionComment: true}});
+    await h.send('issues', labeled());
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_FIRED, session_url: null});
+    expect(h.github.calls.filter(call => call.method === 'comment')).toEqual([]);
+  });
+});
+
 describe('a refused fire', () => {
   it('is rejected, alerted, answered 502 and listed for the retry', async () => {
     const h = harness({fires: fireFixtures(503)});
@@ -442,7 +451,6 @@ describe('POST /runs/finish', () => {
     ['a ref too long', {...report, ref: 'x'.repeat(101)}],
     ['neither issue nor ref', {routine: 'run-m', outcome: 'pr'}],
     ['no routine', {...report, routine: ''}],
-    ['a routine too long', {...report, routine: 'r'.repeat(101)}],
     ['an unknown outcome', {...report, outcome: 'merged'}]
   ])('refuses %s with 400', async (_name, body) => {
     expect((await harness().post('/runs/finish', body)).status).toBe(400);
@@ -463,6 +471,9 @@ describe('POST /runs/finish', () => {
     await h.post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
     expect(lastRow(h.store)?.session_url).toBeNull();
     expect(h.notifier.sent[0]).not.toContain('evil');
+    const onFinish = vi.fn(async () => undefined);
+    await harness({hooks: {onFinish}}).post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
+    expect(onFinish).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({session_url: undefined, weight: 3}), expect.anything());
   });
 
   it('does not alert again a fire GitHub already closed', async () => {

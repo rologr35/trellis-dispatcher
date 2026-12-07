@@ -38,6 +38,16 @@ export const REASONS = {
   carries: (label: string) => `carries ${label}`
 } as const;
 
+/**
+ * The first not-ready label an issue carries: the one reading of `labels.notReady`.
+ * @param labels - The labels the issue carries
+ * @param config - The labels of the configuration
+ * @returns The label, or undefined when it carries none
+ */
+export function notReadyLabel(labels: readonly string[], config: Pick<DispatcherConfig, 'labels'>): string | undefined {
+  return config.labels.notReady.find(label => labels.includes(label));
+}
+
 /** What the dispatcher does with an issue whose dependencies it just evaluated. */
 export type DependencyVerdict = {act: 'label';} | {act: 'human'; reason: string;} | {act: 'none'; reason: string;};
 
@@ -106,7 +116,7 @@ export function dependenciesOf(issue: Authored, comments: readonly Authored[], c
  * @returns The verdict
  */
 export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (number | string)[], config: Pick<DispatcherConfig, 'labels'>): DependencyVerdict {
-  const {run, human, classes, humanOnlyClasses, notReady} = config.labels;
+  const {run, human, classes, humanOnlyClasses} = config.labels;
   if(stillOpen.length > 0) {
     return {act: 'none', reason: `${HOLD_WAITING}${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
   }
@@ -114,7 +124,7 @@ export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (numbe
   if(issue.pull) return {act: 'none', reason: 'a pull request'};
   if(issue.assigned) return {act: 'none', reason: REASONS.assigned};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
-  const held = notReady.find(label => issue.labels.includes(label));
+  const held = notReadyLabel(issue.labels, config);
   if(held) return {act: 'none', reason: REASONS.carries(held)};
   const carried = issue.labels.filter(label => classes.includes(label));
   if(carried.length !== 1) return {act: 'human', reason: carried.length === 0 ? REASONS.noClass : REASONS.manyClasses};
