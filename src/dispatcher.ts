@@ -2,7 +2,7 @@ import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Targe
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
-import {failureOf, GithubApi, type GithubClient} from './github/api';
+import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
 import {branchIssue, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
@@ -110,6 +110,9 @@ export const OUTCOME_UNBLOCKED = 'unblocked';
 
 /** The outcome of an unblocking that failed, which the next tick tries again. */
 export const OUTCOME_UNBLOCK_FAILED = 'unblock failed';
+
+/** The outcome of a retry dropped because the person withdrew its mandate. */
+export const OUTCOME_WITHDRAWN = 'withdrawn';
 
 /** The outcome of an alert sent once under its delivery. */
 export const OUTCOME_ALERTED = 'alerted';
@@ -301,6 +304,7 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
   let outcome = result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED;
   let detail: string | undefined;
   let deferred = false;
+  let tokenRefused = false;
   if(!result.ok) {
     const refusal = failureOf(result);
     const resumed = await hooks.onFireRefused?.(subject, routine, result.status, ctx) ?? null;
@@ -317,7 +321,7 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
   } else {
     const comment = await sessionComment(subject, result.sessionUrl, routine, ctx);
     detail = comment.failure;
-    if(comment.invalidCredential) await invalidToken(ctx, ctx.deps.now());
+    tokenRefused = comment.invalidCredential === true;
   }
   await record(dispatch.deliveryId, {
     kind: 'fire',
@@ -330,8 +334,25 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
     fireText: dispatch.text,
     actor: dispatch.actor
   }, ctx);
+  if(tokenRefused) await invalidToken(ctx, ctx.deps.now());
   if(deferred) return new Response(`deferred ${routine}`);
   return result.ok ? new Response(`fired ${routine}`) : new Response('fire rejected', {status: 502});
+}
+
+/**
+ * Closes an issue unless it is closed already: the one reading of a declared close, at the merge
+ * and in its retry.
+ * @param github - The client
+ * @param issue - The issue
+ * @param read - The issue as already read, if it was
+ * @returns Whether this call closed it, or the failure worded by the call that failed
+ */
+async function closeIfOpen(github: GithubClient, issue: number, read?: GithubResult<GithubIssue>): Promise<{ok: true; closed: boolean;} | {ok: false; failure: string; invalidCredential?: boolean;}> {
+  const state = read ?? await github.issue(issue);
+  if(!state.ok || !state.data) return {ok: false, failure: `issue ${failureOf(state)}`, invalidCredential: state.invalidCredential};
+  if(!state.data.open) return {ok: true, closed: false};
+  const closed = await github.close(issue);
+  return closed.ok ? {ok: true, closed: true} : {ok: false, failure: `close ${failureOf(closed)}`, invalidCredential: closed.invalidCredential};
 }
 
 /**
@@ -455,13 +476,12 @@ async function closeDeclared(merged: MergedChild, deliveryId: string, ctx: Ctx):
   const closed: number[] = [];
   const failed: string[] = [];
   for(const issue of merged.closes) {
-    const read = await github.issue(issue);
-    const result = read.ok && read.data?.open ? await github.close(issue) : read;
+    const result = await closeIfOpen(github, issue);
     if(result.ok) {
-      if(read.data?.open) closed.push(issue);
+      if(result.closed) closed.push(issue);
       continue;
     }
-    const failure = `${result === read ? 'issue' : 'close'} ${failureOf(result)}`;
+    const {failure} = result;
     console.error(`closing #${issue} of pr #${merged.pull} failed: ${failure}`);
     const alert = await notify(ctx, ctx.messages.closeFailed(issue, merged.pull, failure));
     failed.push(withNotifyFailure(`failed #${issue}: ${failure}`, alert) ?? '');
@@ -569,14 +589,15 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries}/${maxRetries}`));
       return;
     }
-    if(await withdrawn(fire.issue, ctx, now)) {
-      console.log(`retry of #${fire.issue} ${fire.routine} dropped: the issue is closed or no longer carries ${ctx.config.labels.run}`);
+    const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
+    const row = {issue: fire.issue, ref: fire.ref, issueClass: fire.issueClass, routine: fire.routine, actor: fire.actor};
+    const dropped = await withdrawn(fire.issue, ctx, now);
+    if(!await store.claim(deliveryId)) return;
+    if(dropped !== null) {
+      await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_WITHDRAWN, detail: dropped}, ctx);
       await store.markAlerted(fire.id);
       return;
     }
-    const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
-    if(!await store.claim(deliveryId)) return;
-    const row = {issue: fire.issue, ref: fire.ref, issueClass: fire.issueClass, routine: fire.routine, actor: fire.actor};
     const target = ctx.config.targets(fire.routine, fire.actor, ctx.env);
     if(target === null) {
       await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_NO_TARGET}, ctx);
@@ -598,20 +619,30 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
 }
 
 /**
- * Whether the person withdrew the mandate of a refused fire on an issue: it is closed, or the run
- * label came off. A read that fails withdraws nothing, since the label the person put still stands
- * as far as the core knows; one refused for the token alerts it.
+ * Why the mandate of a refused fire on an issue no longer stands: the issue closed, the run label
+ * came off, or what `decide` refuses on a fresh label (assigned, a not-ready label, the human
+ * label). A read that fails withdraws nothing, since the label the person put still stands as far
+ * as the core knows; one refused for the token alerts it.
  * @param issue - The fire's issue, if it has one
  * @param ctx - The context
  * @param now - The tick's moment
- * @returns Whether the retry is dropped
+ * @returns The reason the retry is dropped, or null
  */
-async function withdrawn(issue: number | undefined, ctx: Ctx, now: Date): Promise<boolean> {
-  if(issue === undefined || !ctx.github) return false;
+async function withdrawn(issue: number | undefined, ctx: Ctx, now: Date): Promise<string | null> {
+  if(issue === undefined || !ctx.github) return null;
   const read = await ctx.github.issue(issue);
-  if(read.ok && read.data) return !read.data.open || !read.data.labels.includes(ctx.config.labels.run);
-  if(read.invalidCredential) await invalidToken(ctx, now);
-  return false;
+  if(!read.ok || !read.data) {
+    if(read.invalidCredential) await invalidToken(ctx, now);
+    return null;
+  }
+  const {labels} = read.data;
+  const {run, human} = ctx.config.labels;
+  if(!read.data.open) return REASONS.closed;
+  if(!labels.includes(run)) return `${run} taken off`;
+  if(read.data.assigned) return REASONS.assigned;
+  const notReady = notReadyLabel(labels, ctx.config);
+  if(notReady) return REASONS.carries(notReady);
+  return labels.includes(human) ? REASONS.human(human) : null;
 }
 
 /**
@@ -645,13 +676,13 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
     const deliveryId = `${CLOSE_DELIVERY_PREFIX}${failed.id}:${attempt}`;
     if(!await store.claim(deliveryId)) return;
     const row = {issue, ref: `${PULL_REF_PREFIX}${pull}`};
-    const closed = read.ok && read.data?.open ? await github.close(issue) : read;
+    const closed = await closeIfOpen(github, issue, read);
     if(closed.ok) {
       await store.markRetried(failed.id);
       await record(deliveryId, {kind: 'skip', ...row, outcome: REASONS.closed}, ctx);
       return;
     }
-    const failure = `${closed === read ? 'issue' : 'close'} ${failureOf(closed)}`;
+    const {failure} = closed;
     await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_CLOSE_FAILED, detail: failure}, ctx);
     if(closed.invalidCredential) {
       refused = true;

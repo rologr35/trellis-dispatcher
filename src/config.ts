@@ -1,5 +1,5 @@
 import type {Locale} from './vocabulary';
-import {MIN_PENDING_AGE_MINUTES} from './time';
+import {HOUR_MS, MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
 /**
  * What a consumer tells the dispatcher about its project: every label, routine, pattern and time
@@ -162,6 +162,9 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
   timings: Object.keys(DEFAULTS.timings)
 };
 
+/** The timings whose product must fit the retry window: the ones named when it does not. */
+const RETRY_TIMINGS = ['maxRetries', 'cronMinutes', 'retryWindowHours'] as const;
+
 /** The timings that count something, and so are whole numbers. */
 const COUNTS: readonly string[] = ['cronMinutes', 'maxRetries'];
 
@@ -213,10 +216,12 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
     if(typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (COUNTS.includes(key) && !Number.isInteger(value))) invalid.push(`timings.${key}`);
   }
-  // Every retry the window allows must fit in it, or a refused fire leaves the window before its last attempt, unalerted.
-  const retry = {...DEFAULTS.timings, ...timings} as Record<string, unknown>;
-  const allValid = !invalid.some(key => key.startsWith('timings'));
-  if(allValid && (retry.maxRetries as number) * (retry.cronMinutes as number) > (retry.retryWindowHours as number) * 60) invalid.push('timings.maxRetries');
+  // Every retry, and one tick more for its give-up alert, must fit in the window, or a refused fire
+  // leaves the window before it is given up, unalerted.
+  const retry = {...DEFAULTS.timings, ...timings} as Record<string, number>;
+  if(!invalid.some(key => key.startsWith('timings')) && (retry.maxRetries + 1) * retry.cronMinutes * MINUTE_MS > retry.retryWindowHours * HOUR_MS) {
+    invalid.push(...RETRY_TIMINGS.filter(key => Object.hasOwn(timings, key)).map(key => `timings.${key}`));
+  }
   if(invalid.length > 0) return {invalid};
   const valid = given as unknown as DispatcherConfigInput;
   const closeOn = valid.pullRequest?.closeOn ?? {};

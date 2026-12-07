@@ -308,6 +308,17 @@ describe('the fire', () => {
     expect(h.fetch.requests[0].url).toBe('https://fire.example/run-m');
   });
 
+  it('logs the fire even when the alert of a refused token throws', async () => {
+    const h = harness({config: {sessionComment: true}, github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, failing: {comment: 401}}});
+    const claim = h.store.claim.bind(h.store);
+    vi.spyOn(h.store, 'claim').mockImplementation(async delivery => {
+      if(delivery.startsWith(INVALID_TOKEN_DELIVERY_PREFIX)) throw new Error('d1 down');
+      return claim(delivery);
+    });
+    await h.send('issues', labeled()).catch(() => undefined);
+    expect(h.store.rows.find(row => row.kind === 'fire')?.outcome).toBe(OUTCOME_FIRED);
+  });
+
   it('alerts the token once when GitHub refuses the session comment for it', async () => {
     const h = harness({config: {sessionComment: true}, github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, failing: {comment: 401}}});
     expect((await h.send('issues', labeled())).status).toBe(200);
@@ -770,14 +781,34 @@ describe('scheduled: retryRejected', () => {
     expect(h.notifier.sent.filter(each => each === messages(h.config).invalidToken())).toHaveLength(1);
   });
 
-  it('does not retry an issue closed or whose run label came off, and lists it no more', async () => {
+  it.each<[string, (github: FakeGithub) => Promise<unknown>]>([
+    ['its run label came off', github => github.removeLabel(7, 'autonomy-run')],
+    ['it was closed', github => github.close(7)],
+    ['a person took it with the human label', github => github.addLabel(7, 'human')],
+    ['it carries a not-ready label', github => github.addLabel(7, 'not-ready')]
+  ])('does not retry an issue when %s, logs it and lists it no more', async (_case, change) => {
     const {h, id} = await refused();
-    await h.github.removeLabel(7, 'autonomy-run');
+    await change(h.github);
     await h.tick();
     await h.tick();
     expect(fires(h.fetch)).toHaveLength(1);
+    expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'skip', issue: 7, outcome: 'withdrawn'});
     expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
     expect(h.notifier.sent).toEqual([]);
+  });
+
+  it('goes on to the next fire when one throws', async () => {
+    const h = harness({config: {targets: (routine, actor) => {
+      if(actor === 'bob') throw new Error('boom');
+      return {url: `https://fire.example/${routine}`, token: 't'};
+    }}});
+    for(const [issue, actor] of [[7, 'bob'], [8, 'alice']] as const) {
+      await h.store.claim(`d-${issue}`);
+      await h.store.complete(`d-${issue}`, {kind: 'fire', issue, routine: 'run-m', outcome: OUTCOME_REJECTED, fireText: `#${issue}`, actor});
+    }
+    await h.tick();
+    expect(fires(h.fetch).map(each => JSON.parse(each.body ?? '{}').text)).toEqual(['#8']);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('retryRejected: #7 failed: Error: boom'));
   });
 
   it('does not fire a refused fire whose retry is in flight', async () => {
