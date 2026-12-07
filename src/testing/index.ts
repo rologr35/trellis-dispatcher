@@ -1,4 +1,4 @@
-import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, staleBefore, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 
@@ -58,15 +58,8 @@ export class MemoryEventStore implements EventStore {
   }
 
   async claim(deliveryId: string): Promise<boolean> {
-    const existing = this.rows.find(row => row.delivery_id === deliveryId);
-    if(!existing) {
-      this.#insert({kind: 'skip', outcome: OUTCOME_PENDING}, deliveryId);
-      return true;
-    }
-    if(existing.outcome !== OUTCOME_REJECTED) return false;
-    existing.outcome = OUTCOME_PENDING;
-    existing.created_at = this.#stamp();
-    existing.alerted_at = null;
+    if(this.rows.some(row => row.delivery_id === deliveryId)) return false;
+    this.#insert({kind: 'skip', outcome: OUTCOME_PENDING}, deliveryId);
     return true;
   }
 
@@ -118,9 +111,9 @@ export class MemoryEventStore implements EventStore {
   }
 
   async expireStalePending(cutoff: Date): Promise<number> {
-    const limit = cutoff.toISOString();
-    const stale = this.rows.filter(row => row.outcome === OUTCOME_PENDING && row.created_at < limit);
-    for(const row of stale) row.outcome = OUTCOME_REJECTED;
+    const limit = staleBefore(cutoff, this.#now()).toISOString();
+    const stale = this.rows.filter(row => row.kind === 'skip' && row.outcome === OUTCOME_PENDING && row.created_at < limit);
+    for(const row of stale) row.outcome = OUTCOME_EXPIRED;
     return stale.length;
   }
 
@@ -133,7 +126,7 @@ export class MemoryEventStore implements EventStore {
     const waits = (row: EventRow) => (row.outcome ?? '').startsWith(HOLD_WAITING);
     const held = this.rows.filter(row => row.kind === 'skip' && row.issue !== null && waits(row)
       && !this.rows.some(later => later.issue === row.issue && isLater(later, row)
-        && ((later.kind === 'fire' && later.outcome !== OUTCOME_PENDING) || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
+        && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
     return [...new Set(held.map(row => row.issue ?? 0))].sort((a, b) => a - b);
   }
 
@@ -191,8 +184,9 @@ export interface GithubCall {
 export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
 
 /**
- * What the fake GitHub client answers, read at each call, so a suite may add to it after building
- * the fake. A read of an issue it does not hold answers a 404, and of comments or a search,
+ * What the fake GitHub client answers. An issue is read from it at the first call about that
+ * issue, so a suite may add issues after building the fake; its labels are then kept as
+ * `addLabel` and `removeLabel` change them, and later changes to them in the data are not read. A read of an issue it does not hold answers a 404, and of comments or a search,
  * nothing; a write succeeds, except taking off a label an issue it holds does not carry (an issue
  * given without `labels` carries none), which answers a 404 as GitHub does. Labels added or taken
  * off, and a close, show in the issue read afterwards.

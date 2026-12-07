@@ -1,13 +1,16 @@
 import {applyD1Migrations} from 'cloudflare:test';
 import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
-import {D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
+import {MIN_PENDING_AGE_MINUTES} from './time';
 
 /** A store under test, with the rows it holds as the table would. */
 interface Harness {
   store: EventStore;
   rows(): Promise<EventRow[]>;
+  /** Moves every row written so far back in time. */
+  backdate(ms: number): Promise<void>;
 }
 
 /** A moment past every row a case writes. */
@@ -39,12 +42,22 @@ const STORES: [string, () => Promise<Harness>][] = [
     await env.DB.exec('DELETE FROM events');
     return {
       store: new D1EventStore(env.DB),
-      rows: async () => (await env.DB.prepare('SELECT * FROM events ORDER BY id').all<EventRow>()).results
+      rows: async () => (await env.DB.prepare('SELECT * FROM events ORDER BY id').all<EventRow>()).results,
+      backdate: async (ms) => {
+        const {results} = await env.DB.prepare('SELECT id, created_at FROM events').all<Pick<EventRow, 'id' | 'created_at'>>();
+        for(const row of results) await env.DB.prepare('UPDATE events SET created_at = ? WHERE id = ?').bind(new Date(Date.parse(row.created_at) - ms).toISOString(), row.id).run();
+      }
     };
   }],
   ['MemoryEventStore', async () => {
     const store = new MemoryEventStore();
-    return {store, rows: async () => store.rows.map(row => ({...row}))};
+    return {
+      store,
+      rows: async () => store.rows.map(row => ({...row})),
+      backdate: async (ms) => {
+        for(const row of store.rows) row.created_at = new Date(Date.parse(row.created_at) - ms).toISOString();
+      }
+    };
   }]
 ];
 
@@ -55,9 +68,10 @@ beforeAll(async () => {
 describe.each(STORES)('%s', (_name, open) => {
   let store: EventStore;
   let rows: () => Promise<EventRow[]>;
+  let backdate: (ms: number) => Promise<void>;
 
   beforeEach(async () => {
-    ({store, rows} = await open());
+    ({store, rows, backdate} = await open());
   });
 
   /**
@@ -88,30 +102,15 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await rows()).toHaveLength(1);
     });
 
-    it('claims a rejected delivery again, pending, renewed, with its alert cleared', async () => {
+    it('refuses a redelivery of a rejected delivery and leaves its row as it was', async () => {
       const id = await refused('d-1');
       await store.markAlerted(id);
       const [before] = await rows();
       await new Promise(resolve => setTimeout(resolve, 5));
-      expect(await store.claim('d-1')).toBe(true);
-      const [after] = await rows();
-      expect(after).toMatchObject({id, outcome: OUTCOME_PENDING, alerted_at: null});
-      expect(after.created_at > before.created_at).toBe(true);
-    });
-
-    it('claims a rejected delivery again as a pending fire, which ends no hold', async () => {
-      await refused('d-1');
-      await store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`});
-      expect(await store.claim('d-1')).toBe(true);
-      expect((await rows())[0]).toMatchObject({kind: 'fire', outcome: OUTCOME_PENDING, routine: 'run-m'});
-      expect(await store.heldForDependency()).toEqual([7]);
-    });
-
-    it('keeps an older refused fire out of rejectedFires while a later one is claimed again', async () => {
-      await refused('d-0');
-      await refused('d-1');
-      expect(await store.claim('d-1')).toBe(true);
-      expect(await store.rejectedFires(EARLIER())).toEqual([]);
+      expect(await store.claim('d-1')).toBe(false);
+      expect(await rows()).toEqual([before]);
+      expect(before).toMatchObject({outcome: OUTCOME_REJECTED});
+      expect(before.alerted_at).not.toBeNull();
     });
   });
 
@@ -274,26 +273,31 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await store.rejectedFires(EARLIER())).toEqual([]);
     });
 
-    it('leaves a row that is no longer rejected, such as one claimed again', async () => {
-      const id = await refused('d-1');
-      await store.claim('d-1');
-      await store.markRetried(id);
-      expect((await rows())[0].outcome).toBe(OUTCOME_PENDING);
+    it('leaves a row that is not rejected', async () => {
+      await store.append(fire());
+      const [started] = await rows();
+      await store.markRetried(started.id);
+      expect((await rows())[0].outcome).toBe(OUTCOME_FIRED);
     });
   });
 
   describe('expireStalePending', () => {
-    it('turns a stale pending claim back to rejected, listed and claimable again, and leaves a recent one', async () => {
-      await refused('d-1');
+    it('expires a claim never completed past the floor, which rejectedFires never lists', async () => {
       await store.claim('d-1');
-      await store.claim('d-2');
-      expect(await store.expireStalePending(EARLIER())).toBe(0);
-      expect((await rows()).map(row => row.outcome)).toEqual([OUTCOME_PENDING, OUTCOME_PENDING]);
-      expect(await store.expireStalePending(LATER())).toBe(2);
-      expect((await rows()).map(row => row.outcome)).toEqual([OUTCOME_REJECTED, OUTCOME_REJECTED]);
-      expect((await store.rejectedFires(EARLIER())).map(each => each.fireText)).toEqual(['#7']);
-      expect(await store.claim('d-1')).toBe(true);
-      expect(await store.claim('d-2')).toBe(true);
+      await refused('d-2');
+      await backdate(MIN_PENDING_AGE_MINUTES * 60_000 + 60_000);
+      await store.claim('d-3');
+      expect(await store.expireStalePending(LATER())).toBe(1);
+      expect((await rows()).map(row => [row.delivery_id, row.outcome])).toEqual([['d-1', OUTCOME_EXPIRED], ['d-2', OUTCOME_REJECTED], ['d-3', OUTCOME_PENDING]]);
+      expect((await store.rejectedFires(new Date(0))).map(each => each.fireText)).toEqual(['#7']);
+      expect(await store.claim('d-1')).toBe(false);
+    });
+
+    it('keeps a recent claim even when the cutoff is later than it', async () => {
+      await store.claim('d-1');
+      await backdate(MIN_PENDING_AGE_MINUTES * 60_000 - 60_000);
+      expect(await store.expireStalePending(LATER())).toBe(0);
+      expect((await rows())[0].outcome).toBe(OUTCOME_PENDING);
     });
   });
 

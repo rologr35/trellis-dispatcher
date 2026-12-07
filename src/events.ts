@@ -1,3 +1,5 @@
+import {MINUTE_MS, MIN_PENDING_AGE_MINUTES} from './time';
+
 /**
  * The log of the dispatcher: every fire, skip and finish it decides, and every delivery it claims,
  * one row each in the D1 table `events` (`migrations/0001_events.sql`). The strings below are the
@@ -15,6 +17,9 @@ export const OUTCOME_REJECTED = 'rejected';
 
 /** A refused fire whose retry went through. */
 export const OUTCOME_RETRIED = 'retried';
+
+/** A claim never completed, its Worker gone: what `expireStalePending` leaves. */
+export const OUTCOME_EXPIRED = 'expired';
 
 /** The delivery of a retry, as `retry:<id of the refused fire>:<attempt>`. */
 export const RETRY_DELIVERY_PREFIX = 'retry:';
@@ -106,10 +111,9 @@ export interface DeliveryOutcome {
 /** The log the dispatcher reads and writes. */
 export interface EventStore {
   /**
-   * Claims a delivery, so a redelivery is not decided twice. A delivery whose row was rejected is
-   * claimed again: back to pending, its moment renewed and its alert cleared. It stays a fire of its
-   * routine and subject until `complete` writes over it, so an older refused fire it followed is
-   * not retried meanwhile.
+   * Claims a delivery, so a redelivery is not decided twice. Any row of the delivery refuses it,
+   * a rejected one included, and is left as it is: a refused fire is retried by the retry pass,
+   * under deliveries of its own, and after that by a person with a new event.
    * @param deliveryId - The delivery
    * @returns Whether this call claimed it
    */
@@ -143,26 +147,22 @@ export interface EventStore {
    */
   fireStatus(query: FireQuery): Promise<FireStatus>;
   /**
-   * The refused fires since `cutoff` that the retry pass may send again, oldest first. A later
-   * fire of the same routine and subject that is pending, a refused fire claimed again, hides
-   * them until it is decided or `expireStalePending` turns it back.
+   * The refused fires since `cutoff` that the retry pass may send again, oldest first.
    * @param cutoff - The earliest moment a fire may have been refused
    * @returns The fires, each with its count of retries
    */
   rejectedFires(cutoff: Date): Promise<RejectedFire[]>;
   /**
-   * Marks a refused fire as retried. A row no longer rejected, such as one claimed again
-   * meanwhile, is left as it is.
+   * Marks a refused fire as retried. A row that is not rejected is left as it is.
    * @param id - The row
    */
   markRetried(id: number): Promise<void>;
   /**
-   * Turns the claims still pending from before `cutoff` back to rejected: a delivery whose Worker
-   * died before `complete` is then claimable again, and a refused fire claimed again and never
-   * decided is listed by `rejectedFires` again and stops hiding the older ones. Run by the sweep
-   * before `retryRejected`.
+   * Expires the claims never completed, still pending from before `cutoff` and at least
+   * `MIN_PENDING_AGE_MINUTES` old, whatever the cutoff: their Worker is gone. They take the
+   * outcome `expired`, which no pass lists. Run by the sweep.
    * @param cutoff - The moment before which a pending claim is stale
-   * @returns How many claims it turned back
+   * @returns How many claims it expired
    */
   expireStalePending(cutoff: Date): Promise<number>;
   /**
@@ -172,8 +172,8 @@ export interface EventStore {
    */
   outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined>;
   /**
-   * The issues held for a dependency that nothing has decided since: no fire but a pending claim,
-   * and no skip but another wait or a pending claim. Whether each is still open is the caller's to check.
+   * The issues held for a dependency that nothing has decided since: no fire, and no skip but
+   * another wait or a pending claim. Whether each is still open is the caller's to check.
    * @returns The issue numbers, ascending
    */
   heldForDependency(): Promise<number[]>;
@@ -252,6 +252,17 @@ function eventValues(event: DispatchEvent): (string | number | null)[] {
 }
 
 /**
+ * The moment before which a pending claim is stale: the cutoff, held at least
+ * `MIN_PENDING_AGE_MINUTES` before now.
+ * @param cutoff - The cutoff asked for
+ * @param now - The moment now
+ * @returns The moment
+ */
+export function staleBefore(cutoff: Date, now: Date): Date {
+  return new Date(Math.min(cutoff.getTime(), now.getTime() - MIN_PENDING_AGE_MINUTES * MINUTE_MS));
+}
+
+/**
  * A nullable column as an optional field: NULL becomes undefined.
  * @param value - The column's value
  * @returns The field's value
@@ -302,9 +313,8 @@ export class D1EventStore implements EventStore {
   }
 
   async claim(deliveryId: string): Promise<boolean> {
-    const result = await this.#db.prepare(`INSERT INTO events (kind, delivery_id, outcome) VALUES ('skip', ?1, '${OUTCOME_PENDING}')
-      ON CONFLICT (delivery_id) DO UPDATE SET outcome = '${OUTCOME_PENDING}', created_at = ${NOW}, alerted_at = NULL
-      WHERE events.outcome = '${OUTCOME_REJECTED}'`).bind(deliveryId).run();
+    const result = await this.#db.prepare(`INSERT INTO events (kind, delivery_id, outcome) VALUES ('skip', ?, '${OUTCOME_PENDING}')
+      ON CONFLICT (delivery_id) DO NOTHING`).bind(deliveryId).run();
     return result.meta.changes > 0;
   }
 
@@ -366,7 +376,8 @@ export class D1EventStore implements EventStore {
   }
 
   async expireStalePending(cutoff: Date): Promise<number> {
-    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_REJECTED}' WHERE outcome = '${OUTCOME_PENDING}' AND created_at < ?`).bind(cutoff.toISOString()).run();
+    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_EXPIRED}' WHERE kind = 'skip' AND outcome = '${OUTCOME_PENDING}' AND created_at < ?`)
+      .bind(staleBefore(cutoff, new Date()).toISOString()).run();
     return result.meta.changes;
   }
 
@@ -379,7 +390,7 @@ export class D1EventStore implements EventStore {
     const {results} = await this.#db.prepare(`SELECT DISTINCT r.issue FROM events r
       WHERE r.kind = 'skip' AND r.issue IS NOT NULL AND ${opensWith('r.outcome')}
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.issue = r.issue AND ${LATER_THAN}
-          AND ((l.kind = 'fire' AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}') OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}')))
+          AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}')))
       ORDER BY r.issue`).bind(HOLD_WAITING, HOLD_WAITING, HOLD_WAITING, HOLD_WAITING).all<{issue: number;}>();
     return results.map(row => row.issue);
   }
