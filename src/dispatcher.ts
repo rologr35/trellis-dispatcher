@@ -126,6 +126,9 @@ export const OUTCOME_WITHDRAWN = 'withdrawn';
 /** The outcome of an issue whose wait for a dependency a person withdrew, which ends the wait. */
 export const OUTCOME_WAIT_WITHDRAWN = 'wait withdrawn';
 
+/** The outcome of an unblocking dropped because the wait ended while the pass worked on it. */
+export const OUTCOME_WAIT_ENDED = 'wait ended';
+
 /** The outcome of an alert sent once under its delivery. */
 export const OUTCOME_ALERTED = 'alerted';
 
@@ -493,10 +496,12 @@ async function withdrawWait(issue: number, sender: string, detail: string | unde
   if(!(await ctx.deps.store.heldForDependency()).includes(issue)) return null;
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   const row = {kind: 'skip', issue, outcome: OUTCOME_WAIT_WITHDRAWN, actor: sender || undefined, detail} as const;
-  // Written before the alert, unlike other skips: the unblock pass runs on the row, not on the message.
-  await record(deliveryId, row, ctx);
-  const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
-  if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
+  // Written before the alert, unlike other skips: the unblock pass runs on the row, not on the
+  // message, and a wait whose row failed stands, so it is not confirmed.
+  if(await record(deliveryId, row, ctx)) {
+    const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
+    if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
+  }
   return new Response(`skipped: ${OUTCOME_WAIT_WITHDRAWN}`);
 }
 
@@ -822,6 +827,12 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
         await invalidToken(ctx, now);
       }
     };
+    // A person can withdraw the wait since the pass listed it, so it is asked before each write.
+    const ended = async () => !(await store.heldForDependency()).includes(issue);
+    const dropped = async () => {
+      await record(deliveryId, {...own, outcome: OUTCOME_WAIT_ENDED}, ctx);
+    };
+    if(await ended()) return dropped();
     if(kept) {
       // Written before the removal, whose delivery can arrive at once, and by `append`, not `log`:
       // a removal the log does not know of would read as a person's, so it is not made.
@@ -837,8 +848,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
         return unwritten(REMOVE_LABEL_CALL, removed);
       }
     }
-    // A person can have withdrawn the wait since the pass listed it.
-    if(!(await store.heldForDependency()).includes(issue)) return record(deliveryId, {...own, outcome: OUTCOME_WAIT_WITHDRAWN}, ctx);
+    if(kept && await ended()) return dropped();
     if(verdict.act === 'label' && config.start === 'label') {
       const added = await github.addLabel(issue, run);
       if(!added.ok) return unwritten('addLabel', added);
@@ -948,9 +958,10 @@ async function authorizedBody(request: Request, ctx: Ctx): Promise<Record<string
  * @param event - The row
  * @param ctx - The context
  * @param subject - What an alert of a failed write names, when the row does not carry it
+ * @returns Whether it was written
  */
-async function record(deliveryId: string, event: DispatchEvent, ctx: Ctx, subject?: Subject): Promise<void> {
-  await written(() => ctx.deps.store.complete(deliveryId, event), deliveryId, event, ctx, subject);
+async function record(deliveryId: string, event: DispatchEvent, ctx: Ctx, subject?: Subject): Promise<boolean> {
+  return written(() => ctx.deps.store.complete(deliveryId, event), deliveryId, event, ctx, subject);
 }
 
 /**
@@ -969,13 +980,16 @@ async function log(event: DispatchEvent, ctx: Ctx): Promise<void> {
  * @param event - The row
  * @param ctx - The context
  * @param subject - What the alert names; the row's own issue and ref by default
+ * @returns Whether it was written
  */
-async function written(write: () => Promise<void>, what: string, event: DispatchEvent, ctx: Ctx, subject: Subject = {issue: event.issue, ref: event.ref}): Promise<void> {
+async function written(write: () => Promise<void>, what: string, event: DispatchEvent, ctx: Ctx, subject: Subject = {issue: event.issue, ref: event.ref}): Promise<boolean> {
   try {
     await write();
+    return true;
   } catch(err) {
     console.error(`writing the row of ${what} (${event.outcome}) failed: ${String(err)}`);
     await notify(ctx, ctx.messages.logFailed(subject, event.routine, event.outcome, String(err)));
+    return false;
   }
 }
 

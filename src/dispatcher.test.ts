@@ -1,7 +1,7 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
+import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
@@ -1303,9 +1303,34 @@ describe('a withdrawn wait', () => {
       return comments(issue);
     };
     await h.tick();
-    expect(added(h)).toEqual([]);
+    expect(h.github.calls.filter(call => call.method === 'removeLabel' || call.method === 'addLabel')).toEqual([]);
     expect(h.notifier.sent).toEqual([messages(h.config).waitWithdrawn({issue: 7})]);
     expect(h.store.rows.filter(row => row.outcome === OUTCOME_UNBLOCKED)).toEqual([]);
+    expect(withdrawals(h)).toHaveLength(1);
+    expect(h.store.rows).toContainEqual(expect.objectContaining({ref: releaseRef(7), outcome: OUTCOME_WAIT_ENDED}));
+  });
+
+  it('puts no label back of a wait withdrawn while the release takes the label off', async () => {
+    const {h, issues} = await held(true);
+    issues[3] = {open: false};
+    const remove = h.github.removeLabel.bind(h.github);
+    h.github.removeLabel = async (issue, label) => {
+      await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+      return remove(issue, label);
+    };
+    await h.tick();
+    expect(added(h)).toEqual([]);
+  });
+
+  it('is not confirmed when its row cannot be written', async () => {
+    const {h} = await held(false);
+    const complete = h.store.complete.bind(h.store);
+    h.store.complete = async (delivery, event) => {
+      if(event.outcome === OUTCOME_WAIT_WITHDRAWN) throw new Error('D1 down');
+      await complete(delivery, event);
+    };
+    await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+    expect(h.notifier.sent).toEqual([messages(h.config).logFailed({issue: 7}, undefined, OUTCOME_WAIT_WITHDRAWN, 'Error: D1 down')]);
   });
 
   it('is in the log before its alert is sent, and keeps the failure of the alert', async () => {

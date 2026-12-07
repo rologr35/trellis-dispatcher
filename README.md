@@ -157,7 +157,7 @@ A person cancels a wait for a dependency, after which the core neither resumes n
 - with a stop mark in a trusted author's comment, which always works;
 - or by taking the run label off, while it is one the hold could not take off. The core judges this by its log and not by who sent the delivery, so it works when the token is the person's own.
 
-Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over; a run label still on the issue after a stop mark is taken off first. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
+Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over: if it is still on the issue after a stop mark, take it off first, since the core does not. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
 
 ## The scheduled passes
 
@@ -214,6 +214,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_UNBLOCK_FAILED` | `unblock failed` |
 | `OUTCOME_WITHDRAWN` | `withdrawn` |
 | `OUTCOME_WAIT_WITHDRAWN` | `wait withdrawn` |
+| `OUTCOME_WAIT_ENDED` | `wait ended` |
 | `OUTCOME_ALERTED` | `alerted` |
 | `HOLD_WAITING` | `waiting for ` |
 | `HOLD_GATE` | `hard gate: ` |
