@@ -129,7 +129,7 @@ export class GithubApi {
   /**
    * The client of one token on one repository.
    * @param token - The fine-grained token
-   * @param fetchImpl - The fetch to use; a Worker's global `fetch` as it is
+   * @param fetchImpl - The fetch to use, called with no `this`
    * @param options - The repository and the user agent
    */
   constructor(token: string, fetchImpl: typeof fetch, options: GithubApiOptions) {

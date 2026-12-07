@@ -38,7 +38,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx --yes "wrangler@$(node -p "require('$GITHUB_WORKSPACE/package-lock.json').packages['node_modules/@cloudflare/vitest-pool-workers/node_modules/wrangler'].version")" deploy --dry-run --config "$GITHUB_WORKSPACE/template/wrangler.jsonc" --outdir "$RUNNER_TEMP/template"
+      - run: |
+          version=$(node -p "require('$GITHUB_WORKSPACE/package-lock.json').packages['node_modules/@cloudflare/vitest-pool-workers/node_modules/wrangler'].version")
+          test -n "$version"
+          test "$version" != undefined
+          npx --yes "wrangler@$version" deploy --dry-run --config "$GITHUB_WORKSPACE/template/wrangler.jsonc" --outdir "$RUNNER_TEMP/template"
         working-directory: ${{ runner.temp }}
         env:
           WRANGLER_SEND_METRICS: 'false'

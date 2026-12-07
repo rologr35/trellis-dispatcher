@@ -23,7 +23,7 @@
     "./testing": "./src/testing/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.v5.json",
     "lint": "eslint src template eslint.config.mjs vitest.config.ts",
     "test": "vitest run"
   },
