@@ -492,7 +492,12 @@ async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Prom
 async function withdrawWait(issue: number, sender: string, detail: string | undefined, deliveryId: string, ctx: Ctx): Promise<Response | null> {
   if(!(await ctx.deps.store.heldForDependency()).includes(issue)) return null;
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
-  return skip(deliveryId, {issue, outcome: OUTCOME_WAIT_WITHDRAWN, actor: sender || undefined, detail}, ctx, ctx.messages.waitWithdrawn({issue}));
+  const row = {kind: 'skip', issue, outcome: OUTCOME_WAIT_WITHDRAWN, actor: sender || undefined, detail} as const;
+  // Written before the alert, unlike other skips: the unblock pass runs on the row, not on the message.
+  await record(deliveryId, row, ctx);
+  const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
+  if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
+  return new Response(`skipped: ${OUTCOME_WAIT_WITHDRAWN}`);
 }
 
 /**
@@ -806,10 +811,12 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     if(!await store.claim(deliveryId)) return;
     const own = {kind: 'skip', ref: releaseRef(issue)} as const;
     const failed = (failure: string) => record(deliveryId, {...own, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
-    const unwritten = async (call: string, result: GithubResult<null>) => {
-      const failure = `${call} ${failureOf(result)}`;
+    const stuck = async (failure: string) => {
       await failed(failure);
       if(release) await alertOnce(ctx, `${UNBLOCK_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.releaseFailed({issue}, failure));
+    };
+    const unwritten = async (call: string, result: GithubResult<null>) => {
+      await stuck(`${call} ${failureOf(result)}`);
       if(result.invalidCredential) {
         refused = true;
         await invalidToken(ctx, now);
@@ -821,7 +828,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
       try {
         await store.append({...own, outcome: OUTCOME_RELEASING});
       } catch(err) {
-        return failed(`${OUTCOME_RELEASING} not logged: ${String(err)}`);
+        return stuck(`${OUTCOME_RELEASING} not logged: ${String(err)}`);
       }
       const removed = await github.removeLabel(issue, run);
       if(!removed.ok && removed.status !== 404) {
@@ -830,6 +837,8 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
         return unwritten(REMOVE_LABEL_CALL, removed);
       }
     }
+    // A person can have withdrawn the wait since the pass listed it.
+    if(!(await store.heldForDependency()).includes(issue)) return record(deliveryId, {...own, outcome: OUTCOME_WAIT_WITHDRAWN}, ctx);
     if(verdict.act === 'label' && config.start === 'label') {
       const added = await github.addLabel(issue, run);
       if(!added.ok) return unwritten('addLabel', added);

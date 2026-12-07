@@ -320,6 +320,10 @@ const NOT_CLOSED = `NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'finish' A
 /** `column` opens with the text bound at `?`. */
 const opensWith = (column: string) => `substr(${column}, 1, length(?)) = ?`;
 
+/** `columns` of the latest dependency hold of an issue: bound the issue, then `HOLD_WAITING` twice. */
+const latestWait = (columns: string) => `SELECT ${columns} FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
+  ORDER BY created_at DESC, id DESC LIMIT 1`;
+
 /**
  * The values of an event, in the order of `EVENT_COLUMNS`.
  * @param event - The event
@@ -489,15 +493,13 @@ export class D1EventStore implements EventStore {
   }
 
   async holdKeptLabel(issue: number): Promise<boolean> {
-    const row = await this.#db.prepare(`SELECT detail FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
-      ORDER BY created_at DESC, id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING).first<Pick<EventRow, 'detail'>>();
+    const row = await this.#db.prepare(latestWait('detail')).bind(issue, HOLD_WAITING, HOLD_WAITING).first<Pick<EventRow, 'detail'>>();
     return recordsKeptLabel(row?.detail);
   }
 
   async releaseTookLabel(issue: number): Promise<boolean> {
     const row = await this.#db.prepare(`SELECT l.outcome FROM events l
-      JOIN (SELECT created_at, id FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
-        ORDER BY created_at DESC, id DESC LIMIT 1) r ON ${LATER_THAN}
+      JOIN (${latestWait('created_at, id')}) r ON ${LATER_THAN}
       WHERE l.kind = 'skip' AND l.ref = ? AND l.outcome IN ('${OUTCOME_RELEASING}', '${OUTCOME_RELEASE_FAILED}')
       ORDER BY l.created_at DESC, l.id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING, releaseRef(issue)).first<Pick<EventRow, 'outcome'>>();
     return row?.outcome === OUTCOME_RELEASING;

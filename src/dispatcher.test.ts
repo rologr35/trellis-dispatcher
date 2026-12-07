@@ -1198,10 +1198,10 @@ describe('scheduled: a hold whose label removal failed', () => {
 
 describe('a withdrawn wait', () => {
   /** Issue 7 held for #3 by a run label, which the hold took off unless `kept`. */
-  async function held(kept: boolean) {
+  async function held(kept: boolean, start: 'person' | 'label' = 'label') {
     const issues: NonNullable<FakeGithubData['issues']> = {7: {body: `Depends on: #3\n\n${PLAN}`, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}, 3: {open: true}};
     const failing: NonNullable<FakeGithubData['failing']> = kept ? {removeLabel: 500} : {};
-    const h = harness({config: {start: 'label'}, github: {issues, failing}});
+    const h = harness({config: {start}, github: {issues, failing}});
     await h.send('issues', labeled());
     expect(await h.store.heldForDependency()).toEqual([7]);
     delete failing.removeLabel;
@@ -1285,7 +1285,39 @@ describe('a withdrawn wait', () => {
     };
     await h.tick();
     expect(h.github.calls.filter(call => call.method === 'removeLabel' || call.method === 'addLabel')).toEqual([]);
-    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_UNBLOCK_FAILED, detail: 'releasing not logged: Error: D1 down'});
+    expect(h.store.rows).toContainEqual(expect.objectContaining({outcome: OUTCOME_UNBLOCK_FAILED, detail: 'releasing not logged: Error: D1 down'}));
+    await h.tick();
+    expect(h.notifier.sent.filter(text => text === messages(h.config).releaseFailed({issue: 7}, 'releasing not logged: Error: D1 down'))).toHaveLength(1);
+  });
+
+  it.each<[string, boolean, 'person' | 'label']>([
+    ['puts no label back', false, 'label'],
+    ['puts no kept label back', true, 'label'],
+    ['alerts no unblocking', false, 'person']
+  ])('%s of a wait withdrawn while the pass reads it', async (_name, kept, start) => {
+    const {h, issues} = await held(kept, start);
+    issues[3] = {open: false};
+    const comments = h.github.comments.bind(h.github);
+    h.github.comments = async (issue) => {
+      await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+      return comments(issue);
+    };
+    await h.tick();
+    expect(added(h)).toEqual([]);
+    expect(h.notifier.sent).toEqual([messages(h.config).waitWithdrawn({issue: 7})]);
+    expect(h.store.rows.filter(row => row.outcome === OUTCOME_UNBLOCKED)).toEqual([]);
+  });
+
+  it('is in the log before its alert is sent, and keeps the failure of the alert', async () => {
+    const {h} = await held(false);
+    const listed: number[][] = [];
+    h.notifier.send = async () => {
+      listed.push(await h.store.heldForDependency());
+      return {ok: false, error: 'down'};
+    };
+    await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+    expect(listed).toEqual([[]]);
+    expect(withdrawals(h)).toMatchObject([{issue: 7, detail: 'alert failed: down'}]);
   });
 
   it('is written by a trusted stop mark, with the lines after it', async () => {

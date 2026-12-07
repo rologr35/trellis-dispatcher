@@ -157,7 +157,7 @@ A person cancels a wait for a dependency, after which the core neither resumes n
 - with a stop mark in a trusted author's comment, which always works;
 - or by taking the run label off, while it is one the hold could not take off. The core judges this by its log and not by who sent the delivery, so it works when the token is the person's own.
 
-Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over. A stop mark on an issue whose run is open closes that run only; a second one cancels the wait.
+Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over; a run label still on the issue after a stop mark is taken off first. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
 
 ## The scheduled passes
 
