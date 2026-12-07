@@ -88,15 +88,16 @@ function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | 
 }
 
 /**
- * Every `Gates:` value of a plan's texts that names a gate: all of them count, the safe side, and an
- * empty one names a gate too.
+ * Every `Gates:` value of a plan's texts that names a gate: all of them count, the safe side. An
+ * empty one names a gate too, and so does a malformed one: emphasis around the none word
+ * (`*none`, `**none**`) is not the none word, and the value is reported as the plan wrote it.
  * @param plan - The texts
  * @param config - The locale
  * @returns The gates named, empty when every line says none, or null when no text has the line
  */
 function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | null {
   const words = vocabulary(config.locale);
-  const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => unemphasized(match[1])));
+  const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => match[1].trim()));
   if(values.length === 0) return null;
   return values.filter(value => !words.noGates.test(value));
 }
@@ -139,15 +140,6 @@ async function write(thread: IssueThread, ctx: HoldContext, outcome: string, lab
   const alert = await ctx.notifier.send(ctx.messages.holdWriteFailed({issue}, failures));
   if(!alert.ok) console.error(`alert of the hold of #${issue} failed: ${alert.error ?? 'unknown'}`);
   return {outcome, detail: withNotifyFailure(failures.join('; '), alert)};
-}
-
-/**
- * A value as written, without the emphasis around it: `**none**` and `_none_` read as `none`.
- * @param value - What follows the colon
- * @returns The value, trimmed
- */
-function unemphasized(value: string): string {
-  return value.trim().replace(/^[*_]+|[*_]+$/g, '').trim();
 }
 
 /**

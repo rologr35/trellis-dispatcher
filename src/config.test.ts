@@ -81,6 +81,7 @@ describe('readConfig', () => {
     ['labels.notReady', {...REQUIRED, labels: {run: 'autonomy-run', notReady: []}}],
     ['routines.executor', {...REQUIRED, routines: undefined}],
     ['routines.executor', {...REQUIRED, routines: {executor: {}}}],
+    ['routines.executor', {...REQUIRED, routines: {executor: {S: 'r'.repeat(101)}}}],
     ['targets', {...REQUIRED, targets: undefined}],
     ['repository.owner', {...REQUIRED, repository: {name: 'repo'}}],
     ['repository.name', {...REQUIRED, repository: {owner: 'owner'}}]

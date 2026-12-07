@@ -86,8 +86,6 @@ describe('the gate hold', () => {
     expect(await holdOf(thread(PLAN), ctx)).toBeNull();
     expect(await holdOf(thread('- **Gates**: none'), ctx)).toBeNull();
     expect(await holdOf(thread('- **Gates:** none'), ctx)).toBeNull();
-    expect(await holdOf(thread('- **Gates:** **none**'), ctx)).toBeNull();
-    expect(await holdOf(thread('Gates: _none_'), ctx)).toBeNull();
     expect(ctx.github.calls).toEqual([]);
   });
 
@@ -109,6 +107,16 @@ describe('the gate hold', () => {
     const ctx = contextOf();
     const amended = thread(PLAN, [comment('## Amendment (2026-12-07): more\n\nGates: deploy\nGates:')]);
     expect(await holdOf(amended, ctx)).toEqual({outcome: `${HOLD_GATE}deploy; `});
+  });
+
+  it.each(['none*', '*none', '**none**', '_none_', '**none**.', 'none_'])('holds the malformed value %s, never reading it as none', async (value) => {
+    const ctx = contextOf();
+    expect(await holdOf(thread(`Gates: ${value}`), ctx)).toEqual({outcome: `${HOLD_GATE}${value}`});
+  });
+
+  it('reports a gate by the name the plan wrote', async () => {
+    const ctx = contextOf();
+    expect(await holdOf(thread('Gates: __init__'), ctx)).toEqual({outcome: `${HOLD_GATE}__init__`});
   });
 
   it('ignores a Gates line in an outsider comment', async () => {

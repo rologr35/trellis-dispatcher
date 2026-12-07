@@ -1,7 +1,7 @@
-import {type DispatcherConfig, isTrusted, type Target} from './config';
+import {type DispatcherConfig, isTrusted, NAME_LENGTH, type Target} from './config';
 import {notReadyLabel, REASONS} from './dependencies';
 import {type DispatchEvent, type EventStore, type FireQuery, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED} from './events';
-import {fireRoutine} from './fire';
+import {cloudSession, fireRoutine} from './fire';
 import {GithubApi, type GithubClient} from './github/api';
 import {branchIssue, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, readThread} from './holds';
@@ -87,8 +87,6 @@ export const OUTCOME_MERGED = 'merged';
 /** The outcomes a run reports its end with. */
 export const FINISH_OUTCOMES = ['pr', 'planned', 'amended', 'noop', 'stopped', 'error'] as const;
 
-/** The link of a cloud session a fire, a finish or a wait may carry; any other is left out of the alert, the row and the comment. */
-const SESSION_URL = /^https:\/\/claude\.ai\/code\/[\w-]{1,100}$/;
 
 /** How many lines of a stop comment its close keeps, and how long. */
 const COMMENT_DETAIL_LINES = 2;
@@ -249,8 +247,7 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
  */
 async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
   const {subject, routine} = dispatch;
-  const fired = await fireRoutine(dispatch.target, dispatch.text, ctx.deps.fetch);
-  const result = {...fired, sessionUrl: cloudSession(fired.sessionUrl)};
+  const result = await fireRoutine(dispatch.target, dispatch.text, ctx.deps.fetch);
   let outcome = result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED;
   let detail: string | undefined;
   let deferred = false;
@@ -419,9 +416,9 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   if(body instanceof Response) return body;
   const {issue, ref, routine, outcome, detail, session_url: sessionUrl} = body;
   if(issue !== undefined && !positiveInteger(issue)) return badRequest('issue must be a positive integer');
-  if(ref !== undefined && !shortString(ref, 100)) return badRequest('ref must be a short string');
+  if(ref !== undefined && !shortString(ref, NAME_LENGTH)) return badRequest('ref must be a short string');
   if(issue === undefined && ref === undefined) return badRequest('issue or ref is required');
-  if(typeof routine !== 'string' || routine === '') return badRequest('routine is required');
+  if(!shortString(routine, NAME_LENGTH)) return badRequest('routine must be a short string');
   if(typeof outcome !== 'string' || !(FINISH_OUTCOMES as readonly string[]).includes(outcome)) return badRequest(`outcome must be one of ${FINISH_OUTCOMES.join(', ')}`);
   const report: FinishReport = {
     issue: issue as number | undefined,
@@ -434,7 +431,7 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   const {open, closed} = await ctx.deps.store.fireStatus({routines: [routine], issue: report.issue, refs: report.ref === undefined ? undefined : [report.ref]});
   const alert = !open && closed ? null : await notify(ctx, ctx.messages.finish(report));
   await ctx.deps.store.append({kind: 'finish', ...report, detail: alert ? withNotifyFailure(report.detail, alert) : report.detail});
-  await hooks.onFinish?.(report, {...body, session_url: report.sessionUrl}, ctx);
+  await hooks.onFinish?.(report, 'session_url' in body ? {...body, session_url: report.sessionUrl} : body, ctx);
   return new Response('recorded');
 }
 
@@ -531,20 +528,11 @@ function firstLines(lines: readonly string[]): string {
   return lines.map(line => line.trim()).filter(Boolean).slice(0, COMMENT_DETAIL_LINES).join(' ').slice(0, COMMENT_DETAIL_LENGTH);
 }
 
-/**
- * A session URL a run sent, when it is a cloud session's; any other is left out of the alert and the row.
- * @param value - What the body carried
- * @returns The URL, or undefined
- */
-function cloudSession(value: unknown): string | undefined {
-  return typeof value === 'string' && SESSION_URL.test(value) ? value : undefined;
-}
-
 function positiveInteger(value: unknown): boolean {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
-function shortString(value: unknown, max: number): boolean {
+function shortString(value: unknown, max: number): value is string {
   return typeof value === 'string' && value !== '' && value.length <= max;
 }
 

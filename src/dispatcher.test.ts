@@ -451,6 +451,7 @@ describe('POST /runs/finish', () => {
     ['a ref too long', {...report, ref: 'x'.repeat(101)}],
     ['neither issue nor ref', {routine: 'run-m', outcome: 'pr'}],
     ['no routine', {...report, routine: ''}],
+    ['a routine too long', {...report, routine: 'r'.repeat(101)}],
     ['an unknown outcome', {...report, outcome: 'merged'}]
   ])('refuses %s with 400', async (_name, body) => {
     expect((await harness().post('/runs/finish', body)).status).toBe(400);
@@ -474,6 +475,14 @@ describe('POST /runs/finish', () => {
     const onFinish = vi.fn(async () => undefined);
     await harness({hooks: {onFinish}}).post('/runs/finish', {...report, session_url: 'https://evil.example/x'});
     expect(onFinish).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({session_url: undefined, weight: 3}), expect.anything());
+  });
+
+  it('hands onFinish no session_url the run did not send', async () => {
+    const raws: Record<string, unknown>[] = [];
+    await harness({hooks: {onFinish: async (_finish, raw) => {
+      raws.push(raw);
+    }}}).post('/runs/finish', {issue: 7, routine: 'run-m', outcome: 'pr'});
+    expect(raws.map(raw => Object.keys(raw))).toEqual([['issue', 'routine', 'outcome']]);
   });
 
   it('does not alert again a fire GitHub already closed', async () => {
