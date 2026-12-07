@@ -103,6 +103,12 @@ interface SearchPayload {
   items?: unknown;
 }
 
+/**
+ * The calls the dispatcher makes, as a type a fake can implement: the private fields of
+ * `GithubApi` make a fake unassignable to the class itself.
+ */
+export type GithubClient = Pick<GithubApi, 'issue' | 'comments' | 'close' | 'comment' | 'addLabel' | 'removeLabel' | 'search'>;
+
 /** The client of the calls the dispatcher makes on GitHub, all of them on one repository. */
 export class GithubApi {
 

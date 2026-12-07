@@ -1,0 +1,373 @@
+import {type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
+import {hmacHex} from '../signature';
+
+/**
+ * The fakes and builders a suite of the dispatcher, or of a consumer, builds its cases from: the
+ * event store in memory, a GitHub client that records its calls, a fetch that answers from
+ * fixtures, and a signed webhook request. None touches a network.
+ */
+
+/**
+ * `later` was written after `earlier`: by moment, then by id within the same millisecond, as the
+ * D1 store orders them.
+ * @param later - One row
+ * @param earlier - The other
+ * @returns Whether `later` comes after
+ */
+function isLater(later: EventRow, earlier: EventRow): boolean {
+  return later.created_at > earlier.created_at || (later.created_at === earlier.created_at && later.id > earlier.id);
+}
+
+/**
+ * Two rows are about the same subject: the same issue or the same ref of the first.
+ * @param row - The row whose subject counts
+ * @param other - The row compared
+ * @returns Whether they share it
+ */
+function sameSubject(row: EventRow, other: EventRow): boolean {
+  return (row.issue !== null && other.issue === row.issue) || (row.ref !== null && other.ref === row.ref);
+}
+
+/**
+ * Orders rows oldest first.
+ * @param a - One row
+ * @param b - The other
+ * @returns The sort order
+ */
+function oldestFirst(a: EventRow, b: EventRow): number {
+  return isLater(a, b) ? 1 : isLater(b, a) ? -1 : 0;
+}
+
+/** The event store in memory, with the semantics of `D1EventStore` and its rows in the shape of the table. */
+export class MemoryEventStore implements EventStore {
+
+  /** The rows, in the order they were written. */
+  readonly rows: EventRow[] = [];
+
+  readonly #now: () => Date;
+
+  #nextId = 1;
+
+  /**
+   * An empty store.
+   * @param now - The clock that stamps the rows, the real one by default
+   */
+  constructor(now: () => Date = () => new Date()) {
+    this.#now = now;
+  }
+
+  async claim(deliveryId: string): Promise<boolean> {
+    const existing = this.rows.find(row => row.delivery_id === deliveryId);
+    if(!existing) {
+      this.#insert({kind: 'skip', outcome: OUTCOME_PENDING}, deliveryId);
+      return true;
+    }
+    if(existing.outcome !== OUTCOME_REJECTED) return false;
+    existing.outcome = OUTCOME_PENDING;
+    existing.created_at = this.#stamp();
+    existing.alerted_at = null;
+    return true;
+  }
+
+  async complete(deliveryId: string, event: DispatchEvent): Promise<void> {
+    const existing = this.rows.find(row => row.delivery_id === deliveryId);
+    if(existing) Object.assign(existing, columnsOf(event));
+    else this.#insert(event, deliveryId);
+  }
+
+  async append(event: DispatchEvent): Promise<void> {
+    this.#insert(event, null);
+  }
+
+  async unclosedFires(cutoff: Date): Promise<UnclosedFire[]> {
+    const limit = cutoff.toISOString();
+    return this.#started()
+      .filter(row => row.created_at <= limit && row.alerted_at === null && !this.#closed(row))
+      .map(row => unclosedOf(row));
+  }
+
+  async markAlerted(id: number): Promise<void> {
+    const row = this.rows.find(each => each.id === id);
+    if(row) row.alerted_at = this.#stamp();
+  }
+
+  async fireStatus(query: FireQuery): Promise<FireStatus> {
+    const refs = query.refs ?? [];
+    const fires = this.#started().filter(row => query.routines.includes(row.routine ?? '')
+      && ((query.issue !== undefined && row.issue === query.issue) || (row.ref !== null && refs.includes(row.ref))));
+    const open = fires.find(row => !this.#closed(row));
+    return open ? {open: unclosedOf(open), closed: false} : {closed: fires.length > 0};
+  }
+
+  async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
+    const limit = cutoff.toISOString();
+    const isRetry = (row: EventRow) => row.delivery_id?.startsWith(RETRY_DELIVERY_PREFIX) ?? false;
+    return this.rows
+      .filter(row => row.kind === 'fire' && row.outcome === OUTCOME_REJECTED && row.routine !== null && row.fire_text !== null
+        && row.created_at >= limit && row.alerted_at === null && row.delivery_id !== null && !isRetry(row)
+        && !this.rows.some(later => later.kind === 'fire' && later.routine === row.routine && sameSubject(row, later) && isLater(later, row)
+          && (later.outcome === OUTCOME_FIRED || !isRetry(later))))
+      .sort(oldestFirst)
+      .map(row => rejectedOf(row, this.rows.filter(each => each.delivery_id?.startsWith(`${RETRY_DELIVERY_PREFIX}${row.id}:`)).length));
+  }
+
+  async markRetried(id: number): Promise<void> {
+    const row = this.rows.find(each => each.id === id);
+    if(row) row.outcome = OUTCOME_RETRIED;
+  }
+
+  async outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined> {
+    const row = this.rows.find(each => each.delivery_id === deliveryId);
+    return row ? {outcome: row.outcome ?? '', createdAt: row.created_at} : undefined;
+  }
+
+  async heldForDependency(): Promise<number[]> {
+    const waits = (row: EventRow) => (row.outcome ?? '').startsWith(HOLD_WAITING);
+    const held = this.rows.filter(row => row.kind === 'skip' && row.issue !== null && waits(row)
+      && !this.rows.some(later => later.issue === row.issue && isLater(later, row)
+        && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
+    return [...new Set(held.map(row => row.issue ?? 0))].sort((a, b) => a - b);
+  }
+
+  /**
+   * The started fires, oldest first.
+   * @returns The rows
+   */
+  #started(): EventRow[] {
+    return this.rows.filter(row => row.kind === 'fire' && row.outcome === OUTCOME_FIRED && row.routine !== null).sort(oldestFirst);
+  }
+
+  /**
+   * Whether a finish closes a started fire: a later finish of its routine on its issue or ref.
+   * @param fire - The fire
+   * @returns Whether it is closed
+   */
+  #closed(fire: EventRow): boolean {
+    return this.rows.some(row => row.kind === 'finish' && row.routine === fire.routine && sameSubject(fire, row) && isLater(row, fire));
+  }
+
+  /**
+   * Writes a new row.
+   * @param event - What it records
+   * @param deliveryId - Its delivery, or null
+   */
+  #insert(event: Pick<DispatchEvent, 'kind' | 'outcome'> & Partial<DispatchEvent>, deliveryId: string | null): void {
+    this.rows.push({
+      id: this.#nextId++,
+      created_at: this.#stamp(),
+      delivery_id: deliveryId,
+      alerted_at: null,
+      ...columnsOf(event)
+    });
+  }
+
+  /**
+   * The moment now, as the table writes it.
+   * @returns ISO 8601
+   */
+  #stamp(): string {
+    return this.#now().toISOString();
+  }
+}
+
+/**
+ * The columns an event writes, an absent field as null.
+ * @param event - The event
+ * @returns The columns
+ */
+function columnsOf(event: Pick<DispatchEvent, 'kind' | 'outcome'> & Partial<DispatchEvent>): Omit<EventRow, 'id' | 'created_at' | 'delivery_id' | 'alerted_at'> {
+  return {
+    kind: event.kind,
+    issue: event.issue ?? null,
+    ref: event.ref ?? null,
+    class: event.issueClass ?? null,
+    routine: event.routine ?? null,
+    session_url: event.sessionUrl ?? null,
+    outcome: event.outcome,
+    detail: event.detail ?? null,
+    fire_text: event.fireText ?? null,
+    actor: event.actor ?? null
+  };
+}
+
+/** A call the fake GitHub client received. */
+export interface GithubCall {
+  method: keyof GithubClient;
+  args: unknown[];
+}
+
+/** What the fake GitHub client answers; anything left out answers as a GitHub with nothing in it. */
+export interface FakeGithubData {
+  issues?: Record<number, Partial<GithubIssue>>;
+  comments?: Record<number, GithubComment[]>;
+  /** What every search answers. */
+  search?: Partial<GithubIssue>[];
+  /** Methods that fail, with the status they fail with. */
+  failing?: Partial<Record<keyof GithubClient, number>>;
+}
+
+/**
+ * An issue with every field, the given ones over an open issue with nothing on it.
+ * @param fields - What differs
+ * @returns The issue
+ */
+export function githubIssue(fields: Partial<GithubIssue> = {}): GithubIssue {
+  return {
+    number: 1,
+    title: '',
+    body: '',
+    open: true,
+    assigned: false,
+    assignees: [],
+    labels: [],
+    author: '',
+    authorAssociation: '',
+    pull: false,
+    updatedAt: '',
+    createdAt: '',
+    ...fields
+  };
+}
+
+/** A GitHub client that answers from data and records every call, in order. */
+export class FakeGithub implements GithubClient {
+
+  /** The calls, in the order they came. */
+  readonly calls: GithubCall[] = [];
+
+  readonly #data: FakeGithubData;
+
+  /**
+   * A client over some data.
+   * @param data - What it answers
+   */
+  constructor(data: FakeGithubData = {}) {
+    this.#data = data;
+  }
+
+  async issue(issue: number): Promise<GithubResult<GithubIssue>> {
+    return this.#answer('issue', [issue], () => {
+      const found = this.#data.issues?.[issue];
+      return found ? githubIssue({number: issue, ...found}) : undefined;
+    });
+  }
+
+  async comments(issue: number): Promise<GithubResult<GithubComment[]>> {
+    return this.#answer('comments', [issue], () => this.#data.comments?.[issue] ?? []);
+  }
+
+  async close(issue: number, reason: 'completed' | 'not_planned' = 'completed'): Promise<GithubResult<GithubIssue>> {
+    return this.#answer('close', [issue, reason], () => githubIssue({number: issue, ...this.#data.issues?.[issue], open: false}));
+  }
+
+  async comment(issue: number, body: string): Promise<GithubResult<null>> {
+    return this.#answer('comment', [issue, body], () => null);
+  }
+
+  async addLabel(issue: number, label: string): Promise<GithubResult<null>> {
+    return this.#answer('addLabel', [issue, label], () => null);
+  }
+
+  async removeLabel(issue: number, label: string): Promise<GithubResult<null>> {
+    return this.#answer('removeLabel', [issue, label], () => null);
+  }
+
+  async search(query: string, pages = 1): Promise<GithubResult<GithubIssue[]>> {
+    return this.#answer('search', [query, pages], () => (this.#data.search ?? []).map(each => githubIssue(each)));
+  }
+
+  /**
+   * Records a call and answers it.
+   * @param method - The method called
+   * @param args - Its arguments
+   * @param read - The data it answers, undefined for a 404
+   * @returns The result
+   */
+  #answer<T>(method: keyof GithubClient, args: unknown[], read: () => T | undefined): GithubResult<T> {
+    this.calls.push({method, args});
+    const failing = this.#data.failing?.[method];
+    if(failing !== undefined) return {ok: false, status: failing, error: `${method} failed`, ...failing === 401 ? {invalidCredential: true} : {}};
+    const data = read();
+    return data === undefined ? {ok: false, status: 404, error: 'Not Found'} : {ok: true, status: 200, data};
+  }
+}
+
+/** One answer of `recordingFetch`. */
+export interface FetchFixture {
+  /** The method it answers, any by default. */
+  method?: string;
+  /** The URL's path it answers: exact as a string, or a pattern. */
+  path: string | RegExp;
+  /** 200 by default. */
+  status?: number;
+  /** Sent as JSON. */
+  body?: unknown;
+}
+
+/** A request `recordingFetch` received. */
+export interface RecordedRequest {
+  url: string;
+  method: string;
+  /** The body as text, absent when there was none. */
+  body?: string;
+}
+
+/** A fetch that records each request it receives. */
+export type RecordingFetch = typeof fetch & {readonly requests: RecordedRequest[];};
+
+/**
+ * A fetch that answers from fixtures, the first that matches, and a 404 for anything else, and
+ * records the URL and method of every request: given to a real `GithubApi`, a suite asserts what
+ * reached GitHub, and that nothing reached `/merge` or `/graphql`.
+ * @param fixtures - The answers
+ * @returns The fetch, with its `requests`
+ */
+export function recordingFetch(fixtures: readonly FetchFixture[] = []): RecordingFetch {
+  const requests: RecordedRequest[] = [];
+  const fake = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    const body = request.body === null ? undefined : await request.text();
+    requests.push({url: request.url, method: request.method, ...body === undefined ? {} : {body}});
+    const {pathname} = new URL(request.url);
+    const fixture = fixtures.find(each => (each.method === undefined || each.method.toUpperCase() === request.method)
+      && (typeof each.path === 'string' ? each.path === pathname : each.path.test(pathname)));
+    if(!fixture) return Response.json({message: 'Not Found'}, {status: 404});
+    return Response.json(fixture.body ?? null, {status: fixture.status ?? 200});
+  };
+  return Object.assign(fake, {requests});
+}
+
+/** What a signed webhook request carries. */
+export interface WebhookRequestOptions {
+  /** The webhook secret it is signed with. */
+  secret: string;
+  /** `X-GitHub-Event`. */
+  event: string;
+  /** `X-GitHub-Delivery`. */
+  delivery: string;
+  /** The delivery body, serialized as JSON. */
+  payload: unknown;
+  /** Where it is sent, `https://dispatcher.example/github` by default. */
+  url?: string;
+}
+
+/**
+ * A webhook request as GitHub sends one, signed in the form `src/github/webhook.ts` verifies:
+ * `X-Hub-Signature-256` as `sha256=<hex>` of the body.
+ * @param options - The secret, the event, the delivery and the payload
+ * @returns The request
+ */
+export async function signedWebhook(options: WebhookRequestOptions): Promise<Request> {
+  const body = JSON.stringify(options.payload);
+  return new Request(options.url ?? 'https://dispatcher.example/github', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-GitHub-Event': options.event,
+      'X-GitHub-Delivery': options.delivery,
+      'X-Hub-Signature-256': `sha256=${await hmacHex(options.secret, body)}`
+    },
+    body
+  });
+}

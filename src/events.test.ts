@@ -1,0 +1,299 @@
+import {applyD1Migrations} from 'cloudflare:test';
+import {env} from 'cloudflare:workers';
+import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
+import {D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {MemoryEventStore} from './testing';
+
+/** A store under test, with the rows it holds as the table would. */
+interface Harness {
+  store: EventStore;
+  rows(): Promise<EventRow[]>;
+}
+
+/** A moment past every row a case writes. */
+const LATER = () => new Date(Date.now() + 60_000);
+
+/** A moment before every row a case writes. */
+const EARLIER = () => new Date(Date.now() - 60_000);
+
+/**
+ * A fire as the dispatcher logs one.
+ * @param fields - What differs from a started fire of `run-m` on issue 7
+ * @returns The event
+ */
+function fire(fields: Partial<DispatchEvent> = {}): DispatchEvent {
+  return {kind: 'fire', issue: 7, routine: 'run-m', outcome: OUTCOME_FIRED, fireText: '#7', ...fields};
+}
+
+/**
+ * A finish of `run-m` on issue 7.
+ * @param fields - What differs
+ * @returns The event
+ */
+function finish(fields: Partial<DispatchEvent> = {}): DispatchEvent {
+  return {kind: 'finish', issue: 7, routine: 'run-m', outcome: 'finished', ...fields};
+}
+
+const STORES: [string, () => Promise<Harness>][] = [
+  ['D1EventStore', async () => {
+    await env.DB.exec('DELETE FROM events');
+    return {
+      store: new D1EventStore(env.DB),
+      rows: async () => (await env.DB.prepare('SELECT * FROM events ORDER BY id').all<EventRow>()).results
+    };
+  }],
+  ['MemoryEventStore', async () => {
+    const store = new MemoryEventStore();
+    return {store, rows: async () => store.rows.map(row => ({...row}))};
+  }]
+];
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+});
+
+describe.each(STORES)('%s', (_name, open) => {
+  let store: EventStore;
+  let rows: () => Promise<EventRow[]>;
+
+  beforeEach(async () => {
+    ({store, rows} = await open());
+  });
+
+  /**
+   * Logs a fire its routine refused, under a delivery of its own.
+   * @param delivery - The delivery
+   * @param fields - What differs from a fire of `run-m` on issue 7
+   * @returns The row's id
+   */
+  async function refused(delivery: string, fields: Partial<DispatchEvent> = {}): Promise<number> {
+    await store.claim(delivery);
+    await store.complete(delivery, fire({outcome: OUTCOME_REJECTED, ...fields}));
+    const row = (await rows()).find(each => each.delivery_id === delivery);
+    if(!row) throw new Error(`no row of ${delivery}`);
+    return row.id;
+  }
+
+  describe('claim', () => {
+    it('claims a new delivery with a pending skip', async () => {
+      expect(await store.claim('d-1')).toBe(true);
+      expect(await rows()).toMatchObject([{kind: 'skip', delivery_id: 'd-1', outcome: OUTCOME_PENDING}]);
+    });
+
+    it('refuses a redelivery', async () => {
+      await store.claim('d-1');
+      expect(await store.claim('d-1')).toBe(false);
+      await store.complete('d-1', fire());
+      expect(await store.claim('d-1')).toBe(false);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('claims a rejected delivery again, pending, renewed, with its alert cleared', async () => {
+      const id = await refused('d-1');
+      await store.markAlerted(id);
+      const [before] = await rows();
+      await new Promise(resolve => setTimeout(resolve, 5));
+      expect(await store.claim('d-1')).toBe(true);
+      const [after] = await rows();
+      expect(after).toMatchObject({id, outcome: OUTCOME_PENDING, alerted_at: null});
+      expect(after.created_at > before.created_at).toBe(true);
+    });
+  });
+
+  describe('complete and append', () => {
+    it('writes every field of an event over the claimed row', async () => {
+      await store.claim('d-1');
+      await store.complete('d-1', {
+        kind: 'fire',
+        issue: 7,
+        ref: 'pull/8',
+        issueClass: 'M',
+        routine: 'run-m',
+        sessionUrl: 'https://example.com/session/1',
+        outcome: OUTCOME_FIRED,
+        detail: '200',
+        fireText: '#7',
+        actor: 'alice'
+      });
+      expect(await rows()).toMatchObject([{
+        kind: 'fire',
+        delivery_id: 'd-1',
+        issue: 7,
+        ref: 'pull/8',
+        class: 'M',
+        routine: 'run-m',
+        session_url: 'https://example.com/session/1',
+        outcome: OUTCOME_FIRED,
+        detail: '200',
+        fire_text: '#7',
+        actor: 'alice'
+      }]);
+    });
+
+    it('appends a row with no delivery', async () => {
+      await store.append(finish({detail: 'merged'}));
+      expect(await rows()).toMatchObject([{kind: 'finish', delivery_id: null, issue: 7, routine: 'run-m', outcome: 'finished', detail: 'merged', actor: null}]);
+    });
+
+    it('keeps an absent actor as NULL and answers it as undefined', async () => {
+      await refused('d-1');
+      expect((await rows())[0].actor).toBeNull();
+      const [listed] = await store.rejectedFires(EARLIER());
+      expect(listed.actor).toBeUndefined();
+      expect('actor' in listed && listed.actor !== undefined).toBe(false);
+    });
+  });
+
+  describe('unclosedFires', () => {
+    it('lists a started fire no finish closed, at or before the cutoff', async () => {
+      await store.append(fire({sessionUrl: 'https://example.com/s'}));
+      expect(await store.unclosedFires(LATER())).toMatchObject([{issue: 7, routine: 'run-m', sessionUrl: 'https://example.com/s'}]);
+      expect(await store.unclosedFires(EARLIER())).toEqual([]);
+    });
+
+    it('leaves out a rejected fire, an alerted fire and one closed by a finish of its routine', async () => {
+      await store.append(fire({issue: 1, outcome: OUTCOME_REJECTED}));
+      await store.append(fire({issue: 2}));
+      const [alerted] = await store.unclosedFires(LATER());
+      await store.markAlerted(alerted.id);
+      await store.append(fire({issue: 3}));
+      await store.append(finish({issue: 3}));
+      await store.append(fire({ref: 'pull/9', issue: undefined}));
+      await store.append(finish({ref: 'pull/9', issue: undefined}));
+      expect(await store.unclosedFires(LATER())).toEqual([]);
+    });
+
+    it('keeps a fire closed only by the finish of another routine, oldest first', async () => {
+      await store.append(fire({issue: 4}));
+      await store.append(fire({issue: 5}));
+      await store.append(finish({issue: 4, routine: 'run-s'}));
+      expect((await store.unclosedFires(LATER())).map(each => each.issue)).toEqual([4, 5]);
+    });
+
+    it('is not closed by a finish written before it', async () => {
+      await store.append(finish());
+      await store.append(fire());
+      expect(await store.unclosedFires(LATER())).toHaveLength(1);
+    });
+  });
+
+  describe('markAlerted', () => {
+    it('sets alerted_at to now', async () => {
+      await store.append(fire());
+      const [listed] = await store.unclosedFires(LATER());
+      await store.markAlerted(listed.id);
+      const [row] = await rows();
+      expect(row.alerted_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      expect(Math.abs(Date.parse(row.alerted_at ?? '') - Date.now())).toBeLessThan(10_000);
+    });
+  });
+
+  describe('fireStatus', () => {
+    it('answers the oldest of two open fires, then closed once both close', async () => {
+      await store.append(fire());
+      await store.append(fire({routine: 'run-s'}));
+      await store.append(fire({issue: 8}));
+      const query = {routines: ['run-m', 'run-s'], issue: 7};
+      const first = await store.fireStatus(query);
+      expect(first.open).toMatchObject({issue: 7, routine: 'run-m'});
+      expect(first.closed).toBe(false);
+      await store.append(finish());
+      expect((await store.fireStatus(query)).open).toMatchObject({issue: 7, routine: 'run-s'});
+      await store.append(finish({routine: 'run-s'}));
+      expect(await store.fireStatus(query)).toEqual({closed: true});
+    });
+
+    it('reads fires by ref, and answers nothing for routines or refs it never fired', async () => {
+      await store.append(fire({issue: undefined, ref: 'pull/9'}));
+      expect((await store.fireStatus({routines: ['run-m'], refs: ['pull/1', 'pull/9']})).open).toMatchObject({ref: 'pull/9'});
+      expect(await store.fireStatus({routines: ['run-x'], refs: ['pull/9']})).toEqual({closed: false});
+      expect(await store.fireStatus({routines: ['run-m'], refs: ['pull/2']})).toEqual({closed: false});
+      expect(await store.fireStatus({routines: [], refs: ['pull/9']})).toEqual({closed: false});
+    });
+
+    it('does not count a rejected fire as started', async () => {
+      await store.append(fire({outcome: OUTCOME_REJECTED}));
+      expect(await store.fireStatus({routines: ['run-m'], issue: 7})).toEqual({closed: false});
+    });
+  });
+
+  describe('rejectedFires', () => {
+    it('lists a refused fire with its fields, its actor and its count of retries', async () => {
+      const id = await refused('d-1', {issueClass: 'M', actor: 'alice'});
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:1`, fire({outcome: OUTCOME_REJECTED, actor: 'alice'}));
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}1:1`);
+      expect(await store.rejectedFires(EARLIER())).toEqual([{id, issue: 7, issueClass: 'M', routine: 'run-m', fireText: '#7', retries: 1, actor: 'alice'}]);
+    });
+
+    it('leaves out an alerted one, a retry row, one with no delivery, one before the cutoff and one followed by a started fire', async () => {
+      const alerted = await refused('d-1', {issue: 1});
+      await store.markAlerted(alerted);
+      await store.claim('retry:99:1');
+      await store.complete('retry:99:1', fire({issue: 2, outcome: OUTCOME_REJECTED}));
+      await store.append(fire({issue: 3, outcome: OUTCOME_REJECTED}));
+      await refused('d-4', {issue: 4});
+      await store.append(fire({issue: 4}));
+      await refused('d-5', {issue: 5, fireText: undefined});
+      expect(await store.rejectedFires(EARLIER())).toEqual([]);
+      await refused('d-6', {issue: 6});
+      expect(await store.rejectedFires(LATER())).toEqual([]);
+    });
+
+    it('keeps one followed only by a refused retry, and drops one followed by a fire that is not a retry', async () => {
+      const id = await refused('d-1');
+      await store.claim(`retry:${id}:1`);
+      await store.complete(`retry:${id}:1`, fire({outcome: OUTCOME_REJECTED}));
+      expect((await store.rejectedFires(EARLIER())).map(each => each.id)).toEqual([id]);
+      await store.claim('d-2');
+      await store.complete('d-2', fire({outcome: OUTCOME_REJECTED}));
+      expect((await store.rejectedFires(EARLIER())).map(each => each.id)).not.toContain(id);
+    });
+  });
+
+  describe('markRetried', () => {
+    it('sets the outcome retried and takes the row out of rejectedFires', async () => {
+      const id = await refused('d-1');
+      await store.markRetried(id);
+      expect((await rows())[0].outcome).toBe(OUTCOME_RETRIED);
+      expect(await store.rejectedFires(EARLIER())).toEqual([]);
+    });
+  });
+
+  describe('outcomeOf', () => {
+    it('answers the outcome and moment of a completed delivery, and undefined for an unknown one', async () => {
+      await store.claim('d-1');
+      await store.complete('d-1', fire());
+      const [row] = await rows();
+      expect(await store.outcomeOf('d-1')).toEqual({outcome: OUTCOME_FIRED, createdAt: row.created_at});
+      expect(await store.outcomeOf('d-2')).toBeUndefined();
+    });
+  });
+
+  describe('heldForDependency', () => {
+    it('lists an issue held by a waiting skip', async () => {
+      await store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#6`});
+      await store.append({kind: 'skip', issue: 3, outcome: `${HOLD_WAITING}#2`});
+      await store.append({kind: 'skip', issue: 9, outcome: `${HOLD_GATE}deploy`});
+      expect(await store.heldForDependency()).toEqual([3, 7]);
+    });
+
+    it('drops it after a later fire or a later other skip, not after a pending row or another wait', async () => {
+      await store.append({kind: 'skip', issue: 1, outcome: `${HOLD_WAITING}#6`});
+      await store.append(fire({issue: 1}));
+      await store.append({kind: 'skip', issue: 2, outcome: `${HOLD_WAITING}#6`});
+      await store.append({kind: 'skip', issue: 2, outcome: 'no target'});
+      await store.append({kind: 'skip', issue: 3, outcome: `${HOLD_WAITING}#6`});
+      await store.append({kind: 'skip', issue: 3, outcome: OUTCOME_PENDING});
+      await store.append({kind: 'skip', issue: 3, outcome: `${HOLD_WAITING}#5`});
+      await store.append(finish({issue: 3}));
+      expect(await store.heldForDependency()).toEqual([3]);
+    });
+
+    it('lists it again after a later wait', async () => {
+      await store.append(fire({issue: 4}));
+      await store.append({kind: 'skip', issue: 4, outcome: `${HOLD_WAITING}#6`});
+      expect(await store.heldForDependency()).toEqual([4]);
+    });
+  });
+});
