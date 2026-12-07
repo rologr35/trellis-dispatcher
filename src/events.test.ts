@@ -3,7 +3,7 @@ import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import {D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
-import {MIN_PENDING_AGE_MINUTES} from './time';
+import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
 /** A store under test, with the rows it holds as the table would. */
 interface Harness {
@@ -14,10 +14,10 @@ interface Harness {
 }
 
 /** A moment past every row a case writes. */
-const LATER = () => new Date(Date.now() + 60_000);
+const LATER = () => new Date(Date.now() + MINUTE_MS);
 
 /** A moment before every row a case writes. */
-const EARLIER = () => new Date(Date.now() - 60_000);
+const EARLIER = () => new Date(Date.now() - MINUTE_MS);
 
 /**
  * A fire as the dispatcher logs one.
@@ -106,7 +106,6 @@ describe.each(STORES)('%s', (_name, open) => {
       const id = await refused('d-1');
       await store.markAlerted(id);
       const [before] = await rows();
-      await new Promise(resolve => setTimeout(resolve, 5));
       expect(await store.claim('d-1')).toBe(false);
       expect(await rows()).toEqual([before]);
       expect(before).toMatchObject({outcome: OUTCOME_REJECTED});
@@ -285,7 +284,7 @@ describe.each(STORES)('%s', (_name, open) => {
     it('expires a claim never completed past the floor, which rejectedFires never lists', async () => {
       await store.claim('d-1');
       await refused('d-2');
-      await backdate(MIN_PENDING_AGE_MINUTES * 60_000 + 60_000);
+      await backdate((MIN_PENDING_AGE_MINUTES + 1) * MINUTE_MS);
       await store.claim('d-3');
       expect(await store.expireStalePending(LATER())).toBe(1);
       expect((await rows()).map(row => [row.delivery_id, row.outcome])).toEqual([['d-1', OUTCOME_EXPIRED], ['d-2', OUTCOME_REJECTED], ['d-3', OUTCOME_PENDING]]);
@@ -295,7 +294,7 @@ describe.each(STORES)('%s', (_name, open) => {
 
     it('keeps a recent claim even when the cutoff is later than it', async () => {
       await store.claim('d-1');
-      await backdate(MIN_PENDING_AGE_MINUTES * 60_000 - 60_000);
+      await backdate((MIN_PENDING_AGE_MINUTES - 1) * MINUTE_MS);
       expect(await store.expireStalePending(LATER())).toBe(0);
       expect((await rows())[0].outcome).toBe(OUTCOME_PENDING);
     });
@@ -329,6 +328,12 @@ describe.each(STORES)('%s', (_name, open) => {
       await store.append({kind: 'skip', issue: 3, outcome: `${HOLD_WAITING}#5`});
       await store.append(finish({issue: 3}));
       expect(await store.heldForDependency()).toEqual([3]);
+    });
+
+    it('keeps it after a later claim that expired, which decided nothing', async () => {
+      await store.append({kind: 'skip', issue: 5, outcome: `${HOLD_WAITING}#6`});
+      await store.append({kind: 'skip', issue: 5, outcome: OUTCOME_EXPIRED});
+      expect(await store.heldForDependency()).toEqual([5]);
     });
 
     it('lists it again after a later wait', async () => {

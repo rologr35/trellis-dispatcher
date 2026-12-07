@@ -1,6 +1,7 @@
-import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, staleBefore, type UnclosedFire, unclosedOf} from '../events';
+import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
+import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
 
 /**
  * The fakes and builders a suite of the dispatcher, or of a consumer, builds its cases from: the
@@ -37,6 +38,17 @@ function sameSubject(row: EventRow, other: EventRow): boolean {
  */
 function oldestFirst(a: EventRow, b: EventRow): number {
   return isLater(a, b) ? 1 : isLater(b, a) ? -1 : 0;
+}
+
+/**
+ * The moment before which a pending claim is stale: the cutoff, held at least
+ * `MIN_PENDING_AGE_MINUTES` before now, as `D1EventStore.expireStalePending` counts it in SQL.
+ * @param cutoff - The cutoff asked for
+ * @param now - The moment now
+ * @returns The moment
+ */
+function staleBefore(cutoff: Date, now: Date): Date {
+  return new Date(Math.min(cutoff.getTime(), now.getTime() - MIN_PENDING_AGE_MINUTES * MINUTE_MS));
 }
 
 /** The event store in memory, with the semantics of `D1EventStore` and its rows in the shape of the table. */
@@ -126,7 +138,7 @@ export class MemoryEventStore implements EventStore {
     const waits = (row: EventRow) => (row.outcome ?? '').startsWith(HOLD_WAITING);
     const held = this.rows.filter(row => row.kind === 'skip' && row.issue !== null && waits(row)
       && !this.rows.some(later => later.issue === row.issue && isLater(later, row)
-        && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING))));
+        && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING && later.outcome !== OUTCOME_EXPIRED))));
     return [...new Set(held.map(row => row.issue ?? 0))].sort((a, b) => a - b);
   }
 
@@ -184,9 +196,9 @@ export interface GithubCall {
 export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
 
 /**
- * What the fake GitHub client answers. An issue is read from it at the first call about that
- * issue, so a suite may add issues after building the fake; its labels are then kept as
- * `addLabel` and `removeLabel` change them, and later changes to them in the data are not read. A read of an issue it does not hold answers a 404, and of comments or a search,
+ * What the fake GitHub client answers, read at each call, so a suite may change it after building
+ * the fake. Only an issue's labels are read once, at the first call that needs them, and then
+ * kept as `addLabel` and `removeLabel` change them. A read of an issue it does not hold answers a 404, and of comments or a search,
  * nothing; a write succeeds, except taking off a label an issue it holds does not carry (an issue
  * given without `labels` carries none), which answers a 404 as GitHub does. Labels added or taken
  * off, and a close, show in the issue read afterwards.

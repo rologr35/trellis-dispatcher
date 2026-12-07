@@ -1,4 +1,4 @@
-import {MINUTE_MS, MIN_PENDING_AGE_MINUTES} from './time';
+import {MIN_PENDING_AGE_MINUTES} from './time';
 
 /**
  * The log of the dispatcher: every fire, skip and finish it decides, and every delivery it claims,
@@ -147,7 +147,8 @@ export interface EventStore {
    */
   fireStatus(query: FireQuery): Promise<FireStatus>;
   /**
-   * The refused fires since `cutoff` that the retry pass may send again, oldest first.
+   * The refused fires since `cutoff` that the retry pass may send again, oldest first. A later
+   * fire of the same routine and subject hides one, unless that fire is a retry still refused.
    * @param cutoff - The earliest moment a fire may have been refused
    * @returns The fires, each with its count of retries
    */
@@ -160,7 +161,9 @@ export interface EventStore {
   /**
    * Expires the claims never completed, still pending from before `cutoff` and at least
    * `MIN_PENDING_AGE_MINUTES` old, whatever the cutoff: their Worker is gone. They take the
-   * outcome `expired`, which no pass lists. Run by the sweep.
+   * outcome `expired`, which no pass lists and which ends no hold. Only `claim` writes a pending
+   * row. Run by the sweep, in any order among its passes. The floor is counted on the database's
+   * clock, which stamps `created_at`.
    * @param cutoff - The moment before which a pending claim is stale
    * @returns How many claims it expired
    */
@@ -173,7 +176,7 @@ export interface EventStore {
   outcomeOf(deliveryId: string): Promise<DeliveryOutcome | undefined>;
   /**
    * The issues held for a dependency that nothing has decided since: no fire, and no skip but
-   * another wait or a pending claim. Whether each is still open is the caller's to check.
+   * another wait or a claim pending or expired. Whether each is still open is the caller's to check.
    * @returns The issue numbers, ascending
    */
   heldForDependency(): Promise<number[]>;
@@ -249,17 +252,6 @@ const opensWith = (column: string) => `substr(${column}, 1, length(?)) = ?`;
 function eventValues(event: DispatchEvent): (string | number | null)[] {
   const columns = columnsOf(event);
   return EVENT_COLUMNS.map(column => columns[column]);
-}
-
-/**
- * The moment before which a pending claim is stale: the cutoff, held at least
- * `MIN_PENDING_AGE_MINUTES` before now.
- * @param cutoff - The cutoff asked for
- * @param now - The moment now
- * @returns The moment
- */
-export function staleBefore(cutoff: Date, now: Date): Date {
-  return new Date(Math.min(cutoff.getTime(), now.getTime() - MIN_PENDING_AGE_MINUTES * MINUTE_MS));
 }
 
 /**
@@ -376,8 +368,9 @@ export class D1EventStore implements EventStore {
   }
 
   async expireStalePending(cutoff: Date): Promise<number> {
-    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_EXPIRED}' WHERE kind = 'skip' AND outcome = '${OUTCOME_PENDING}' AND created_at < ?`)
-      .bind(staleBefore(cutoff, new Date()).toISOString()).run();
+    const floor = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-${MIN_PENDING_AGE_MINUTES} minutes')`;
+    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_EXPIRED}'
+      WHERE kind = 'skip' AND outcome = '${OUTCOME_PENDING}' AND created_at < min(?, ${floor})`).bind(cutoff.toISOString()).run();
     return result.meta.changes;
   }
 
@@ -390,7 +383,7 @@ export class D1EventStore implements EventStore {
     const {results} = await this.#db.prepare(`SELECT DISTINCT r.issue FROM events r
       WHERE r.kind = 'skip' AND r.issue IS NOT NULL AND ${opensWith('r.outcome')}
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.issue = r.issue AND ${LATER_THAN}
-          AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') <> '${OUTCOME_PENDING}')))
+          AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') NOT IN ('${OUTCOME_PENDING}', '${OUTCOME_EXPIRED}'))))
       ORDER BY r.issue`).bind(HOLD_WAITING, HOLD_WAITING, HOLD_WAITING, HOLD_WAITING).all<{issue: number;}>();
     return results.map(row => row.issue);
   }
