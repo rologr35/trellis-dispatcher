@@ -1,7 +1,7 @@
 import {type DispatcherConfig, isTrusted} from './config';
 import {dependenciesOf, labelledLine} from './dependencies';
 import {HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING} from './events';
-import type {GithubClient, GithubComment, GithubIssue, GithubResult} from './github/api';
+import {failureOf, type GithubClient, type GithubComment, type GithubIssue, type GithubResult} from './github/api';
 import type {Messages} from './messages';
 import {type Notifier, withNotifyFailure} from './notifier';
 import {vocabulary} from './vocabulary';
@@ -42,13 +42,22 @@ const THREAD_UNREADABLE = 'thread unreadable: ';
  * Reads an issue and its comments.
  * @param github - The client
  * @param issue - The issue number
- * @returns The thread, or the reason of a read that failed
+ * @returns The thread, or the reason of a read that failed, flagged when GitHub refused the token
  */
-export async function readThread(github: GithubClient, issue: number): Promise<{ok: true; thread: IssueThread;} | {ok: false; reason: string;}> {
+export async function readThread(github: GithubClient, issue: number): Promise<{ok: true; thread: IssueThread;} | {ok: false; reason: string; invalidCredential?: true;}> {
   const [read, comments] = await Promise.all([github.issue(issue), github.comments(issue)]);
-  if(!read.ok || !read.data) return {ok: false, reason: `${THREAD_UNREADABLE}${read.status}`};
-  if(!comments.ok) return {ok: false, reason: `${THREAD_UNREADABLE}${comments.status}`};
+  const failed = !read.ok || !read.data ? read : comments.ok ? null : comments;
+  if(failed || !read.data) return unreadable(failed ?? read);
   return {ok: true, thread: {issue: read.data, comments: comments.data ?? []}};
+}
+
+/**
+ * The failure of a thread read, flagged when GitHub refused the token.
+ * @param failed - The read that failed
+ * @returns The failure
+ */
+function unreadable(failed: GithubResult<unknown>): {ok: false; reason: string; invalidCredential?: true;} {
+  return {ok: false, reason: `${THREAD_UNREADABLE}${failed.status}`, ...failed.invalidCredential ? {invalidCredential: true} : {}};
 }
 
 /**
@@ -109,7 +118,7 @@ function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | 
  * @param ctx - The configuration and the client
  * @returns The open ones, in the order the line names them
  */
-async function openDependencies(thread: IssueThread, ctx: HoldContext): Promise<number[]> {
+export async function openDependencies(thread: IssueThread, ctx: HoldContext): Promise<number[]> {
   const {issues} = dependenciesOf(thread.issue, thread.comments, ctx.config);
   const open: number[] = [];
   for(const issue of issues) {
@@ -134,7 +143,7 @@ async function write(thread: IssueThread, ctx: HoldContext, outcome: string, lab
   for(const label of labels) results.push(['addLabel', await ctx.github.addLabel(issue, label)]);
   results.push(['comment', await ctx.github.comment(issue, comment)]);
   // A 404 taking the run label off is a label somebody took off meanwhile: the hold stands.
-  const failures = results.filter(([call, result]) => !result.ok && !(call === 'removeLabel' && result.status === 404)).map(([call, result]) => `${call} ${result.status} ${result.error ?? ''}`.trim());
+  const failures = results.filter(([call, result]) => !result.ok && !(call === 'removeLabel' && result.status === 404)).map(([call, result]) => `${call} ${failureOf(result)}`);
   if(failures.length === 0) return {outcome};
   for(const failure of failures) console.error(`holding #${issue} (${outcome}): ${failure}`);
   const alert = await ctx.notifier.send(ctx.messages.holdWriteFailed({issue}, failures));

@@ -1,4 +1,4 @@
-import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
@@ -112,14 +112,24 @@ export class MemoryEventStore implements EventStore {
       .filter(row => row.kind === 'fire' && row.outcome === OUTCOME_REJECTED && row.routine !== null && row.fire_text !== null
         && row.created_at >= limit && row.alerted_at === null && row.delivery_id !== null && !isRetry(row)
         && !this.rows.some(later => later.kind === 'fire' && later.routine === row.routine && sameSubject(row, later) && isLater(later, row)
-          && (later.outcome === OUTCOME_FIRED || !isRetry(later))))
+          && (later.outcome === OUTCOME_FIRED || !isRetry(later)))
+        && !this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_PENDING))
       .sort(oldestFirst)
-      .map(row => rejectedOf(row, this.rows.filter(each => each.delivery_id?.startsWith(`${RETRY_DELIVERY_PREFIX}${row.id}:`)).length));
+      .map(row => rejectedOf(row, this.#attempts(RETRY_DELIVERY_PREFIX, row).length));
   }
 
   async markRetried(id: number): Promise<void> {
     const row = this.rows.find(each => each.id === id);
-    if(row?.outcome === OUTCOME_REJECTED) row.outcome = OUTCOME_RETRIED;
+    if(row?.outcome === OUTCOME_REJECTED || row?.outcome === OUTCOME_CLOSE_FAILED) row.outcome = OUTCOME_RETRIED;
+  }
+
+  async failedCloses(cutoff: Date): Promise<FailedClose[]> {
+    const limit = cutoff.toISOString();
+    return this.rows
+      .filter(row => row.kind === 'skip' && row.outcome === OUTCOME_CLOSE_FAILED && row.issue !== null && row.delivery_id === null
+        && row.created_at >= limit && row.alerted_at === null)
+      .sort(oldestFirst)
+      .map(row => failedCloseOf(row, this.#attempts(CLOSE_DELIVERY_PREFIX, row).length));
   }
 
   async expireStalePending(cutoff: Date): Promise<number> {
@@ -140,6 +150,16 @@ export class MemoryEventStore implements EventStore {
       && !this.rows.some(later => later.issue === row.issue && isLater(later, row)
         && (later.kind === 'fire' || (later.kind === 'skip' && !waits(later) && later.outcome !== OUTCOME_PENDING && later.outcome !== OUTCOME_EXPIRED))));
     return [...new Set(held.map(row => row.issue ?? 0))].sort((a, b) => a - b);
+  }
+
+  /**
+   * The rows of the attempts of a row: those whose delivery opens with the prefix, its id and a colon.
+   * @param prefix - The delivery prefix of the attempts
+   * @param row - The row they retry
+   * @returns The rows
+   */
+  #attempts(prefix: string, row: EventRow): EventRow[] {
+    return this.rows.filter(each => each.delivery_id?.startsWith(`${prefix}${row.id}:`));
   }
 
   /**

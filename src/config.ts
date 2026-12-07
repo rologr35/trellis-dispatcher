@@ -1,4 +1,5 @@
 import type {Locale} from './vocabulary';
+import {HOUR_MS, MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
 /**
  * What a consumer tells the dispatcher about its project: every label, routine, pattern and time
@@ -56,7 +57,21 @@ export interface DispatcherConfig {
     closeDeclared: boolean;
   };
   sessionComment: boolean;
-  timings: {unclosedAfterHours: number; cronMinutes: number; maxRetries: number; retryWindowHours: number;};
+  /**
+   * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
+   * every retry, and one tick for its give-up alert, must fit in the window.
+   */
+  timings: {
+    unclosedAfterHours: number;
+    cronMinutes: number;
+    maxRetries: number;
+    retryWindowHours: number;
+    /**
+     * How long a claim stays pending before the sweep expires it. The store never expires one
+     * younger than `MIN_PENDING_AGE_MINUTES`, so a lower value acts as that floor.
+     */
+    pendingAfterMinutes: number;
+  };
 }
 
 /** What a consumer passes: the required keys, and any default it changes. */
@@ -132,7 +147,8 @@ export const DEFAULTS = {
     unclosedAfterHours: 2,
     cronMinutes: 15,
     maxRetries: 8,
-    retryWindowHours: 12
+    retryWindowHours: 12,
+    pendingAfterMinutes: MIN_PENDING_AGE_MINUTES
   }
 } as const satisfies Omit<DispatcherConfig, 'repository' | 'labels' | 'routines' | 'targets'> & {labels: Omit<DispatcherConfig['labels'], 'run' | 'notReady'>;};
 
@@ -149,6 +165,9 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
   'pullRequest.closeOn': ['opened', 'label'],
   timings: Object.keys(DEFAULTS.timings)
 };
+
+/** The timings whose product must fit the retry window: the ones named when it does not. */
+const RETRY_TIMINGS = ['maxRetries', 'cronMinutes', 'retryWindowHours'] as const;
 
 /** The timings that count something, and so are whole numbers. */
 const COUNTS: readonly string[] = ['cronMinutes', 'maxRetries'];
@@ -200,6 +219,12 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   for(const [key, value] of Object.entries(timings)) {
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
     if(typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (COUNTS.includes(key) && !Number.isInteger(value))) invalid.push(`timings.${key}`);
+  }
+  // Every retry, and one tick more for its give-up alert, must fit in the window, or a refused fire
+  // leaves the window before it is given up, unalerted.
+  const retry = {...DEFAULTS.timings, ...timings} as Record<string, number>;
+  if(!invalid.some(key => key.startsWith('timings')) && (retry.maxRetries + 1) * retry.cronMinutes * MINUTE_MS > retry.retryWindowHours * HOUR_MS) {
+    invalid.push(...RETRY_TIMINGS.filter(key => Object.hasOwn(timings, key)).map(key => `timings.${key}`));
   }
   if(invalid.length > 0) return {invalid};
   const valid = given as unknown as DispatcherConfigInput;

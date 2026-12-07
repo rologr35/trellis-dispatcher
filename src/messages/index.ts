@@ -69,16 +69,19 @@ export interface Words {
   logFailed(outcome: string, error: string): string;
   sessionLine(url: string, routine: string, at: string): string;
   dependencyWait(named: string, run: string, several: boolean): string;
+  /** The dependency comment when the core puts the label back by itself. */
+  dependencyWaitByItself(named: string, run: string, several: boolean): string;
   gateHold(run: string): string;
   emptyLine: string;
   gateHoldNext: string;
   planHold(run: string): string;
   planHoldNext(run: string, notReady: string): string;
   withdrawn: string;
+  personStarts: string;
 }
 
 /** What a catalogue reads of the configuration. */
-export type MessageConfig = Pick<DispatcherConfig, 'locale' | 'timeZone' | 'repository'> & {labels: Pick<DispatcherConfig['labels'], 'run' | 'notReady'>;};
+export type MessageConfig = Pick<DispatcherConfig, 'locale' | 'timeZone' | 'repository' | 'start'> & {labels: Pick<DispatcherConfig['labels'], 'run' | 'notReady'>;};
 
 /** Every message of the core, in one locale. */
 export interface Messages {
@@ -110,7 +113,7 @@ export interface Messages {
   logFailed(subject: Subject, routine: string | undefined, outcome: string, error: string): string;
   /** The comment that links a fire's session, dated in the configured time zone. */
   sessionLine(sessionUrl: string, routine: string, now: Date): string;
-  /** The comment of a dependency hold, naming what is still open. */
+  /** The comment of a dependency hold, naming what is still open; at `start = label` it says the core puts the label back. */
   dependencyWait(named: readonly string[]): string;
   /** The comment of a gate hold, one line per `Gates:` line that names one. */
   gateHold(gates: readonly string[]): string;
@@ -118,6 +121,8 @@ export interface Messages {
   planHold(): string;
   /** The detail of a fire closed because its run label came off. */
   withdrawn: string;
+  /** Why `unblocked` puts no label at `start = person`. */
+  personStarts: string;
 }
 
 /**
@@ -182,10 +187,11 @@ export function messages(config: MessageConfig): Messages {
     closeFailed: (issue, pull, error) => lines(words.closeFailed(issue, pull, error), link(issue)),
     logFailed: (subject, routine, outcome, error) => lines(`${[name(subject), routine].filter(Boolean).join(' ')}: ${words.logFailed(outcome, error)}`, link(subject.issue)),
     sessionLine: (sessionUrl, routine, now) => words.sessionLine(sessionUrl, routine, localMinute(now, config.timeZone)),
-    dependencyWait: named => words.dependencyWait(named.join(', '), run, named.length > 1),
+    dependencyWait: named => (config.start === 'label' ? words.dependencyWaitByItself : words.dependencyWait)(named.join(', '), run, named.length > 1),
     gateHold: gates => [words.gateHold(run), '', ...gates.map(gate => `- Gates: ${gate ? codeSpan(gate) : words.emptyLine}`), '', words.gateHoldNext].join('\n'),
     planHold: () => [words.planHold(run), '', words.planHoldNext(run, notReady[0])].join('\n'),
-    withdrawn: words.withdrawn
+    withdrawn: words.withdrawn,
+    personStarts: words.personStarts
   };
 }
 

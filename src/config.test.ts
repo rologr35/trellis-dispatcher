@@ -1,5 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, envTargets, isTrusted, readConfig, trellisPreset} from './config';
+import {MIN_PENDING_AGE_MINUTES} from './time';
 
 const targets = () => null;
 
@@ -45,7 +46,7 @@ describe('readConfig', () => {
     ['pullRequest.closeOn', config => config.pullRequest.closeOn, {opened: false}],
     ['pullRequest.closeDeclared', config => config.pullRequest.closeDeclared, false],
     ['sessionComment', config => config.sessionComment, false],
-    ['timings', config => config.timings, {unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 8, retryWindowHours: 12}]
+    ['timings', config => config.timings, {unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 8, retryWindowHours: 12, pendingAfterMinutes: MIN_PENDING_AGE_MINUTES}]
   ])('defaults %s', (_key, read, expected) => {
     expect(read(valid(REQUIRED))).toEqual(expected);
   });
@@ -61,7 +62,7 @@ describe('readConfig', () => {
       trustedAssociations: ['OWNER'],
       pullRequest: {issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true},
       sessionComment: true,
-      timings: {maxRetries: 3, retryWindowHours: 0.5}
+      timings: {maxRetries: 3, retryWindowHours: 1}
     });
     expect(config.locale).toBe('es');
     expect(config.timeZone).toBe('America/New_York');
@@ -71,7 +72,12 @@ describe('readConfig', () => {
     expect(config.trustedAssociations).toEqual(['OWNER']);
     expect(config.pullRequest).toEqual({issueBranch: /^\d+-[a-z]+$/, closeOn: {opened: true, label: 'ready'}, closeDeclared: true});
     expect(config.sessionComment).toBe(true);
-    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 0.5});
+    expect(config.timings).toEqual({unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 3, retryWindowHours: 1, pendingAfterMinutes: MIN_PENDING_AGE_MINUTES});
+  });
+
+  it('keeps a pendingAfterMinutes as given, the store holding the floor', () => {
+    expect(valid({...REQUIRED, timings: {pendingAfterMinutes: 45}}).timings.pendingAfterMinutes).toBe(45);
+    expect(valid({...REQUIRED, timings: {pendingAfterMinutes: 5}}).timings.pendingAfterMinutes).toBe(5);
   });
 
   it.each<[string, unknown]>([
@@ -128,6 +134,10 @@ describe('readConfig', () => {
     ['trustedAssociations', {trustedAssociations: ['OWNER', '']}],
     ['timings.maxRetries', {timings: {maxRetries: 2.5}}],
     ['timings.unclosedAfterHours', {timings: {unclosedAfterHours: Infinity}}],
+    ['timings.pendingAfterMinutes', {timings: {pendingAfterMinutes: -1}}],
+    ['timings.maxRetries', {timings: {maxRetries: 48}}],
+    ['timings.retryWindowHours', {timings: {retryWindowHours: 2}}],
+    ['timings.pendingAfterMinutes', {timings: {pendingAfterMinutes: Number.NaN}}],
     ['sessionComments', {sessionComments: true}],
     ['labels.humanOnly', {labels: {run: 'autonomy-run', notReady: ['x'], humanOnly: []}}],
     ['pullRequest.closedeclared', {pullRequest: {closedeclared: true}}],

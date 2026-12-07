@@ -1,6 +1,7 @@
 import {type DispatcherConfig, isTrusted} from './config';
 import {HOLD_WAITING} from './events';
 import type {GithubIssue} from './github/api';
+import {classesOf} from './github/webhook';
 import {issueReferences} from './reference';
 import {vocabulary} from './vocabulary';
 
@@ -35,7 +36,10 @@ export const REASONS = {
   noClass: 'no class label',
   manyClasses: 'more than one class label',
   human: (label: string) => `label ${label} runs in a session, never alone`,
-  carries: (label: string) => `carries ${label}`
+  carries: (label: string) => `carries ${label}`,
+  pull: 'a pull request',
+  takenOff: (label: string) => `${label} taken off`,
+  reclassed: (routine: string) => `the class it carries now fires ${routine}`
 } as const;
 
 /**
@@ -121,12 +125,12 @@ export function dependencyVerdict(issue: GithubIssue, stillOpen: readonly (numbe
     return {act: 'none', reason: `${HOLD_WAITING}${stillOpen.map(each => (typeof each === 'number' ? `#${each}` : each)).join(', ')}`};
   }
   if(!issue.open) return {act: 'none', reason: REASONS.closed};
-  if(issue.pull) return {act: 'none', reason: 'a pull request'};
+  if(issue.pull) return {act: 'none', reason: REASONS.pull};
   if(issue.assigned) return {act: 'none', reason: REASONS.assigned};
   if(issue.labels.includes(run)) return {act: 'none', reason: `already carries ${run}`};
   const held = notReadyLabel(issue.labels, config);
   if(held) return {act: 'none', reason: REASONS.carries(held)};
-  const carried = issue.labels.filter(label => classes.includes(label));
+  const carried = classesOf(issue.labels, classes);
   if(carried.length !== 1) return {act: 'human', reason: carried.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   if(humanOnlyClasses.includes(carried[0])) return {act: 'human', reason: `class ${carried[0]} takes ${run} only from a person`};
   if(issue.labels.includes(human)) return {act: 'human', reason: REASONS.human(human)};

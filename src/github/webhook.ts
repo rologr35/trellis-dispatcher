@@ -205,10 +205,20 @@ function parseLabelChange(payload: unknown, action: 'labeled' | 'unlabeled', cla
     open: issue.state === 'open',
     assigned: Array.isArray(issue.assignees) && issue.assignees.length > 0,
     labels: names,
-    classes: names.filter(name => classes.includes(name)),
+    classes: classesOf(names, classes),
     author: authorOf(issue.user, issue.author_association),
     sender: loginOf(sender)
   };
+}
+
+/**
+ * The labels of an issue that are classes of the configuration: the one reading of an issue's class.
+ * @param labels - Every label the issue carries
+ * @param classes - The classes of the configuration
+ * @returns The labels that are classes
+ */
+export function classesOf(labels: readonly string[], classes: readonly string[]): string[] {
+  return labels.filter(label => classes.includes(label));
 }
 
 /**

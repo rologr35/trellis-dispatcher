@@ -1,7 +1,7 @@
 import {applyD1Migrations} from 'cloudflare:test';
 import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
-import {D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {CLOSE_DELIVERY_PREFIX, D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
@@ -262,6 +262,47 @@ describe.each(STORES)('%s', (_name, open) => {
       await store.complete('d-2', fire({outcome: OUTCOME_REJECTED}));
       expect((await store.rejectedFires(EARLIER())).map(each => each.id)).not.toContain(id);
     });
+
+    it('leaves out one whose retry is in flight, lists it again once that claim expires, and not once it fires', async () => {
+      const id = await refused('d-1');
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
+      expect(await store.rejectedFires(EARLIER())).toEqual([]);
+      await backdate((MIN_PENDING_AGE_MINUTES + 1) * MINUTE_MS);
+      await store.expireStalePending(LATER());
+      expect((await store.rejectedFires(new Date(0))).map(each => [each.id, each.retries])).toEqual([[id, 1]]);
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:2`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:2`, fire());
+      expect(await store.rejectedFires(new Date(0))).toEqual([]);
+    });
+  });
+
+  describe('failedCloses', () => {
+    /**
+     * Logs a declared close that failed, as the merged pull request's pass appends it.
+     * @param issue - The issue it could not close
+     * @param pull - The pull request that declares it
+     * @returns The row's id
+     */
+    async function failedClose(issue: number, pull = 20): Promise<number> {
+      await store.append({kind: 'skip', issue, ref: `pr#${pull}`, outcome: OUTCOME_CLOSE_FAILED, detail: 'close 500'});
+      return (await rows()).at(-1)?.id ?? 0;
+    }
+
+    it('lists a failed close with its issue, its pull request and its retries, and not a retry of it', async () => {
+      const id = await failedClose(3);
+      await store.claim(`${CLOSE_DELIVERY_PREFIX}${id}:1`);
+      await store.complete(`${CLOSE_DELIVERY_PREFIX}${id}:1`, {kind: 'skip', issue: 3, ref: 'pr#20', outcome: OUTCOME_CLOSE_FAILED});
+      await store.claim(`${CLOSE_DELIVERY_PREFIX}${id}1:1`);
+      expect(await store.failedCloses(EARLIER())).toEqual([{id, issue: 3, pull: 20, retries: 1}]);
+    });
+
+    it('leaves out an alerted one, a retried one and one before the cutoff, oldest first', async () => {
+      await store.markAlerted(await failedClose(1));
+      await store.markRetried(await failedClose(2));
+      const kept = [await failedClose(4, 21), await failedClose(5, 22)];
+      expect((await store.failedCloses(EARLIER())).map(each => each.id)).toEqual(kept);
+      expect(await store.failedCloses(LATER())).toEqual([]);
+    });
   });
 
   describe('markRetried', () => {
@@ -270,6 +311,14 @@ describe.each(STORES)('%s', (_name, open) => {
       await store.markRetried(id);
       expect((await rows())[0].outcome).toBe(OUTCOME_RETRIED);
       expect(await store.rejectedFires(EARLIER())).toEqual([]);
+    });
+
+    it('takes a failed close out of failedCloses', async () => {
+      await store.append({kind: 'skip', issue: 3, ref: 'pr#20', outcome: OUTCOME_CLOSE_FAILED});
+      const [failed] = await rows();
+      await store.markRetried(failed.id);
+      expect((await rows())[0].outcome).toBe(OUTCOME_RETRIED);
+      expect(await store.failedCloses(EARLIER())).toEqual([]);
     });
 
     it('leaves a row that is not rejected', async () => {
