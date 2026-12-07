@@ -36,6 +36,22 @@ export const PULL_REF_PREFIX = 'pr#';
 /** The delivery of a run label put back once a dependency closed. */
 export const UNBLOCK_DELIVERY_PREFIX = 'unblock:';
 
+/** A release about to take off the run label a dependency hold left on. */
+export const OUTCOME_RELEASING = 'releasing';
+
+/** A release that could not take that label off. */
+export const OUTCOME_RELEASE_FAILED = 'release failed';
+
+/**
+ * The `ref` of the rows an issue's unblocking writes about itself, with no `issue`, so that none of
+ * them ends the wait.
+ * @param issue - The issue
+ * @returns The ref
+ */
+export function releaseRef(issue: number): string {
+  return `${UNBLOCK_DELIVERY_PREFIX}#${issue}`;
+}
+
 /** The delivery of the alert of a token GitHub refused. */
 export const INVALID_TOKEN_DELIVERY_PREFIX = 'invalid-token:';
 
@@ -85,7 +101,7 @@ export interface DispatchEvent {
   detail?: string;
   /** The text a fire sent, which a retry sends again. */
   fireText?: string;
-  /** The login whose routine fired. */
+  /** The login whose routine fired, or, on a `wait withdrawn` row, who withdrew the wait. */
   actor?: string;
 }
 
@@ -233,6 +249,13 @@ export interface EventStore {
    * @returns Whether it could not; false for an issue never held for a dependency
    */
   holdKeptLabel(issue: number): Promise<boolean>;
+  /**
+   * Whether a release since the latest dependency hold of an issue took its run label off, or is
+   * taking it off: the latest of its `releasing` and `release failed` rows is `releasing`.
+   * @param issue - The issue
+   * @returns Whether it did; false for an issue never held for a dependency
+   */
+  releaseTookLabel(issue: number): Promise<boolean>;
 }
 
 /** A row of `events` as D1 answers it. */
@@ -296,6 +319,10 @@ const NOT_CLOSED = `NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'finish' A
 
 /** `column` opens with the text bound at `?`. */
 const opensWith = (column: string) => `substr(${column}, 1, length(?)) = ?`;
+
+/** `columns` of the latest dependency hold of an issue: bound the issue, then `HOLD_WAITING` twice. */
+const latestWait = (columns: string) => `SELECT ${columns} FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
+  ORDER BY created_at DESC, id DESC LIMIT 1`;
 
 /**
  * The values of an event, in the order of `EVENT_COLUMNS`.
@@ -466,8 +493,15 @@ export class D1EventStore implements EventStore {
   }
 
   async holdKeptLabel(issue: number): Promise<boolean> {
-    const row = await this.#db.prepare(`SELECT detail FROM events WHERE kind = 'skip' AND issue = ? AND ${opensWith('outcome')}
-      ORDER BY created_at DESC, id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING).first<Pick<EventRow, 'detail'>>();
+    const row = await this.#db.prepare(latestWait('detail')).bind(issue, HOLD_WAITING, HOLD_WAITING).first<Pick<EventRow, 'detail'>>();
     return recordsKeptLabel(row?.detail);
+  }
+
+  async releaseTookLabel(issue: number): Promise<boolean> {
+    const row = await this.#db.prepare(`SELECT l.outcome FROM events l
+      JOIN (${latestWait('created_at, id')}) r ON ${LATER_THAN}
+      WHERE l.kind = 'skip' AND l.ref = ? AND l.outcome IN ('${OUTCOME_RELEASING}', '${OUTCOME_RELEASE_FAILED}')
+      ORDER BY l.created_at DESC, l.id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING, releaseRef(issue)).first<Pick<EventRow, 'outcome'>>();
+    return row?.outcome === OUTCOME_RELEASING;
   }
 }

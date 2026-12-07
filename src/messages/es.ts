@@ -28,7 +28,7 @@ export const es: Words = {
   noTarget: 'sin destino configurado, no se lanza',
   notRead: (run, reason) => `no se lanza ${run}, no se pudo leer el plan (${reason})`,
   holdWriteFailed: failures => `la retención no se pudo escribir en GitHub (${failures}); no se lanza`,
-  releaseFailed: failure => `sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque en GitHub (${failure}); se reintenta en el próximo tick`,
+  releaseFailed: failure => `sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque (${failure}); se reintenta en el próximo tick`,
   closeFailed: (issue, pull, error) => `No se pudo cerrar #${issue} que la PR #${pull} declara: ${error}`,
   logFailed: (outcome, error) => `no se pudo escribir el registro (${outcome}): ${error}`,
   sessionLine: (url, routine, at) => `Sesión de Claude: ${url} (${routine}, ${at})`,
@@ -39,6 +39,8 @@ export const es: Words = {
   gateHoldNext: 'Lo hace una persona en su sesión: cada línea `Gates:` del plan y de sus enmiendas cuenta, así que una enmienda no la levanta.',
   planHold: run => `El dispatcher no lanza ${run}: el plan no lleva la línea \`Gates:\`.`,
   planHoldNext: (run, notReady) => `Una enmienda la añade, \`Gates: ninguno\` o los gates que toca; luego se quita \`${notReady}\` y se pone \`${run}\`.`,
+  waitWithdrawn: 'se retiró su espera de una dependencia; el dispatcher ya no lo retoma',
+  waitNotWithdrawn: 'no se pudo registrar el retiro; su espera de una dependencia sigue en pie. Escribe de nuevo la marca de parada',
   withdrawn: 'mandato retirado: la corrida se detendrá en su siguiente comprobación; si aun así abre una PR, se cierra sin mezclar',
   personStarts: 'una persona arranca cada corrida'
 };

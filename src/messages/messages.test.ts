@@ -152,11 +152,31 @@ describe('holdWriteFailed', () => {
 
 describe('releaseFailed', () => {
   it('es', () => {
-    expect(es.releaseFailed({issue: 7}, 'removeLabel 500')).toBe(`#7: sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque en GitHub (removeLabel 500); se reintenta en el próximo tick\n${URL_7}`);
+    expect(es.releaseFailed({issue: 7}, 'removeLabel 500')).toBe(`#7: sus dependencias cerraron, pero no se pudo mover la etiqueta de arranque (removeLabel 500); se reintenta en el próximo tick\n${URL_7}`);
   });
 
   it('en', () => {
-    expect(en.releaseFailed({issue: 7}, 'addLabel 500')).toBe(`#7: its dependencies closed, but the run label could not be moved on GitHub (addLabel 500); the next tick tries again\n${URL_7}`);
+    expect(en.releaseFailed({issue: 7}, 'addLabel 500')).toBe(`#7: its dependencies closed, but the run label could not be moved (addLabel 500); the next tick tries again\n${URL_7}`);
+  });
+});
+
+describe('waitWithdrawn', () => {
+  it('es', () => {
+    expect(es.waitWithdrawn({issue: 7})).toBe(`#7: se retiró su espera de una dependencia; el dispatcher ya no lo retoma\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.waitWithdrawn({issue: 7})).toBe(`#7: its wait for a dependency is withdrawn; the dispatcher will not resume it\n${URL_7}`);
+  });
+});
+
+describe('waitNotWithdrawn', () => {
+  it('es', () => {
+    expect(es.waitNotWithdrawn({issue: 7})).toBe(`#7: no se pudo registrar el retiro; su espera de una dependencia sigue en pie. Escribe de nuevo la marca de parada\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.waitNotWithdrawn({issue: 7})).toBe(`#7: the withdrawal could not be recorded; its wait for a dependency still stands. Write the stop mark again\n${URL_7}`);
   });
 });
 

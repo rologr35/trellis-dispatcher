@@ -1,6 +1,6 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
@@ -122,6 +122,12 @@ export const OUTCOME_UNBLOCK_FAILED = 'unblock failed';
 
 /** The outcome of a retry dropped because the person withdrew its mandate. */
 export const OUTCOME_WITHDRAWN = 'withdrawn';
+
+/** The outcome of an issue whose wait for a dependency a person withdrew, which ends the wait. */
+export const OUTCOME_WAIT_WITHDRAWN = 'wait withdrawn';
+
+/** The outcome of an unblocking dropped because the wait ended while the pass worked on it. */
+export const OUTCOME_WAIT_ENDED = 'wait ended';
 
 /** The outcome of an alert sent once under its delivery. */
 export const OUTCOME_ALERTED = 'alerted';
@@ -277,12 +283,26 @@ async function fromIssue(payload: unknown, deliveryId: string, ctx: Ctx, hooks: 
   const withdrawn = parseUnlabeled(payload, config.labels.classes);
   if(withdrawn) {
     if(withdrawn.label !== config.labels.run) return noContent();
-    return await closeFire({routines: executorRoutines(config), issue: withdrawn.issue}, 'stopped', ctx.messages.withdrawn, deliveryId, ctx) ?? noContent();
+    return await closeFire({routines: executorRoutines(config), issue: withdrawn.issue}, 'stopped', ctx.messages.withdrawn, deliveryId, ctx)
+      ?? (await tookKeptLabel(withdrawn.issue, ctx.deps.store) ? await withdrawWait(withdrawn.issue, withdrawn.sender, undefined, deliveryId, ctx) : null)
+      ?? noContent();
   }
   const labeled = parseLabeled(payload, config.labels.classes);
   if(!labeled || labeled.label !== config.labels.run) return noContent();
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   return runLabel(labeled, deliveryId, ctx, hooks);
+}
+
+/**
+ * Whether a run label taken off an issue was a person's removal of one a dependency hold left on:
+ * one the hold could not take off and no release has taken since. Judged by the log, never by the
+ * sender, since the core's token can be the account of the person.
+ * @param issue - The issue
+ * @param store - The log
+ * @returns Whether it was
+ */
+async function tookKeptLabel(issue: number, store: EventStore): Promise<boolean> {
+  return await store.holdKeptLabel(issue) && !await store.releaseTookLabel(issue);
 }
 
 /**
@@ -444,7 +464,8 @@ async function closeFire(query: FireQuery, outcome: string, detail: string | und
 }
 
 /**
- * An `issue_comment` delivery: a stop mark on its first line, by a trusted author, closes the run.
+ * An `issue_comment` delivery: a stop mark on its first line, by a trusted author, closes the run,
+ * or withdraws the wait of an issue with none open.
  * @param payload - The delivery
  * @param deliveryId - Its id
  * @param ctx - The context
@@ -455,7 +476,35 @@ async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Prom
   if(!comment || !isTrusted(ctx.config, comment.author.association)) return noContent();
   const [first, ...rest] = comment.body.split('\n');
   if(!ctx.config.marks.stop.includes(first.trim())) return noContent();
-  return await closeFire({routines: executorRoutines(ctx.config), issue: comment.issue}, 'stopped', firstLines(rest) || undefined, deliveryId, ctx) ?? noContent();
+  const detail = firstLines(rest) || undefined;
+  return await closeFire({routines: executorRoutines(ctx.config), issue: comment.issue}, 'stopped', detail, deliveryId, ctx)
+    ?? await withdrawWait(comment.issue, comment.sender, detail, deliveryId, ctx)
+    ?? noContent();
+}
+
+/**
+ * Ends the wait of an issue held for a dependency, on a person's word, so that no pass resumes it.
+ * The delivery is claimed only when there is a wait to end.
+ * @param issue - The issue
+ * @param sender - Who withdrew it, empty when the delivery did not say
+ * @param detail - What the event says
+ * @param deliveryId - The delivery
+ * @param ctx - The context
+ * @returns The answer, or null when the issue waits for nothing
+ */
+async function withdrawWait(issue: number, sender: string, detail: string | undefined, deliveryId: string, ctx: Ctx): Promise<Response | null> {
+  if(!(await ctx.deps.store.heldForDependency()).includes(issue)) return null;
+  if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
+  const row = {kind: 'skip', issue, outcome: OUTCOME_WAIT_WITHDRAWN, actor: sender || undefined, detail} as const;
+  // Written before the alert, unlike other skips: the unblock pass runs on the row, not on the
+  // message, and a wait whose row failed stands, which the person is told: a redelivery is a duplicate.
+  if(!await record(deliveryId, row, ctx)) {
+    await notify(ctx, ctx.messages.waitNotWithdrawn({issue}));
+    return new Response('wait withdrawal not recorded');
+  }
+  const alert = await notify(ctx, ctx.messages.waitWithdrawn({issue}));
+  if(!alert.ok) await record(deliveryId, {...row, detail: withNotifyFailure(detail, alert)}, ctx);
+  return new Response(`skipped: ${OUTCOME_WAIT_WITHDRAWN}`);
 }
 
 /**
@@ -767,20 +816,41 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     if(verdict.act === 'none') return;
     const deliveryId = `${UNBLOCK_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
     if(!await store.claim(deliveryId)) return;
-    const failed = (failure: string) => record(deliveryId, {kind: 'skip', ref: `${UNBLOCK_DELIVERY_PREFIX}#${issue}`, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
-    const unwritten = async (call: string, result: GithubResult<null>) => {
-      const failure = `${call} ${failureOf(result)}`;
+    const own = {kind: 'skip', ref: releaseRef(issue)} as const;
+    const failed = (failure: string) => record(deliveryId, {...own, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
+    const stuck = async (failure: string) => {
       await failed(failure);
       if(release) await alertOnce(ctx, `${UNBLOCK_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.releaseFailed({issue}, failure));
+    };
+    const unwritten = async (call: string, result: GithubResult<null>) => {
+      await stuck(`${call} ${failureOf(result)}`);
       if(result.invalidCredential) {
         refused = true;
         await invalidToken(ctx, now);
       }
     };
+    // A person can withdraw the wait since the pass listed it, so it is asked before each write.
+    const ended = async () => !(await store.heldForDependency()).includes(issue);
+    const dropped = async () => {
+      await record(deliveryId, {...own, outcome: OUTCOME_WAIT_ENDED}, ctx);
+    };
+    if(await ended()) return dropped();
     if(kept) {
+      // Written before the removal, whose delivery can arrive at once, and by `append`, not `log`:
+      // a removal the log does not know of would read as a person's, so it is not made.
+      try {
+        await store.append({...own, outcome: OUTCOME_RELEASING});
+      } catch(err) {
+        return stuck(`${OUTCOME_RELEASING} not logged: ${String(err)}`);
+      }
       const removed = await github.removeLabel(issue, run);
-      if(!removed.ok && removed.status !== 404) return unwritten(REMOVE_LABEL_CALL, removed);
+      if(!removed.ok && removed.status !== 404) {
+        // A row of its own: the claim's keeps the moment of the claim, earlier than `releasing`.
+        await log({...own, outcome: OUTCOME_RELEASE_FAILED, detail: failureOf(removed)}, ctx);
+        return unwritten(REMOVE_LABEL_CALL, removed);
+      }
     }
+    if(kept && await ended()) return dropped();
     if(verdict.act === 'label' && config.start === 'label') {
       const added = await github.addLabel(issue, run);
       if(!added.ok) return unwritten('addLabel', added);
@@ -890,9 +960,10 @@ async function authorizedBody(request: Request, ctx: Ctx): Promise<Record<string
  * @param event - The row
  * @param ctx - The context
  * @param subject - What an alert of a failed write names, when the row does not carry it
+ * @returns Whether it was written
  */
-async function record(deliveryId: string, event: DispatchEvent, ctx: Ctx, subject?: Subject): Promise<void> {
-  await written(() => ctx.deps.store.complete(deliveryId, event), deliveryId, event, ctx, subject);
+async function record(deliveryId: string, event: DispatchEvent, ctx: Ctx, subject?: Subject): Promise<boolean> {
+  return written(() => ctx.deps.store.complete(deliveryId, event), deliveryId, event, ctx, subject);
 }
 
 /**
@@ -911,13 +982,16 @@ async function log(event: DispatchEvent, ctx: Ctx): Promise<void> {
  * @param event - The row
  * @param ctx - The context
  * @param subject - What the alert names; the row's own issue and ref by default
+ * @returns Whether it was written
  */
-async function written(write: () => Promise<void>, what: string, event: DispatchEvent, ctx: Ctx, subject: Subject = {issue: event.issue, ref: event.ref}): Promise<void> {
+async function written(write: () => Promise<void>, what: string, event: DispatchEvent, ctx: Ctx, subject: Subject = {issue: event.issue, ref: event.ref}): Promise<boolean> {
   try {
     await write();
+    return true;
   } catch(err) {
     console.error(`writing the row of ${what} (${event.outcome}) failed: ${String(err)}`);
     await notify(ctx, ctx.messages.logFailed(subject, event.routine, event.outcome, String(err)));
+    return false;
   }
 }
 

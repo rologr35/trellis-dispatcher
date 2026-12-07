@@ -77,6 +77,8 @@ export interface Words {
   gateHoldNext: string;
   planHold(run: string): string;
   planHoldNext(run: string, notReady: string): string;
+  waitWithdrawn: string;
+  waitNotWithdrawn: string;
   withdrawn: string;
   personStarts: string;
 }
@@ -122,6 +124,10 @@ export interface Messages {
   gateHold(gates: readonly string[]): string;
   /** The comment of a plan with no `Gates:` line. */
   planHold(): string;
+  /** A wait for a dependency that a person withdrew. */
+  waitWithdrawn(subject: Subject): string;
+  /** A withdrawal whose row could not be written, so the wait stands. */
+  waitNotWithdrawn(subject: Subject): string;
   /** The detail of a fire closed because its run label came off. */
   withdrawn: string;
   /** Why `unblocked` puts no label at `start = person`. */
@@ -194,6 +200,8 @@ export function messages(config: MessageConfig): Messages {
     dependencyWait: named => (config.start === 'label' ? words.dependencyWaitByItself : words.dependencyWait)(named.join(', '), run, named.length > 1),
     gateHold: gates => [words.gateHold(run), '', ...gates.map(gate => `- Gates: ${gate ? codeSpan(gate) : words.emptyLine}`), '', words.gateHoldNext].join('\n'),
     planHold: () => [words.planHold(run), '', words.planHoldNext(run, notReady[0])].join('\n'),
+    waitWithdrawn: subject => lines(`${name(subject)}: ${words.waitWithdrawn}`, link(subject.issue)),
+    waitNotWithdrawn: subject => lines(`${name(subject)}: ${words.waitNotWithdrawn}`, link(subject.issue)),
     withdrawn: words.withdrawn,
     personStarts: words.personStarts
   };
