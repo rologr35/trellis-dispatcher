@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {type DispatcherConfig, type DispatcherConfigInput, isTrusted, readConfig, trellisPreset} from './config';
+import {type DispatcherConfig, type DispatcherConfigInput, envTargets, isTrusted, readConfig, trellisPreset} from './config';
 
 const targets = () => null;
 
@@ -186,5 +186,33 @@ describe('isTrusted', () => {
 
   it.each(['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'NONE', undefined])('does not trust %s', (association) => {
     expect(isTrusted(config, association)).toBe(false);
+  });
+});
+
+describe('envTargets', () => {
+  const env = {
+    FIRE_URL_RUN_M__ALICE: 'https://fire.example/alice', FIRE_TOKEN_RUN_M__ALICE: 'ta',
+    FIRE_URL_RUN_M: 'https://fire.example/m', FIRE_TOKEN_RUN_M: 'tm',
+    FIRE_URL_MY_ROUTINE: 'https://fire.example/r', FIRE_TOKEN_MY_ROUTINE: 'tr',
+    FIRE_URL_HALF: 'https://fire.example/h'
+  };
+
+  it('picks the pair of the person over the routine', () => {
+    expect(envTargets('run-m', 'alice', env)).toEqual({url: 'https://fire.example/alice', token: 'ta'});
+  });
+
+  it('falls back to the routine for another person or none', () => {
+    expect(envTargets('run-m', 'outsider', env)).toEqual({url: 'https://fire.example/m', token: 'tm'});
+    expect(envTargets('run-m', undefined, env)).toEqual({url: 'https://fire.example/m', token: 'tm'});
+  });
+
+  it('turns every character outside A-Z0-9 into an underscore', () => {
+    expect(envTargets('my.routine', 'outsider', env)).toEqual({url: 'https://fire.example/r', token: 'tr'});
+  });
+
+  it('answers null with half a pair, an empty value or nothing', () => {
+    expect(envTargets('half', undefined, env)).toBeNull();
+    expect(envTargets('run-m', undefined, {FIRE_URL_RUN_M: 'u', FIRE_TOKEN_RUN_M: ''})).toBeNull();
+    expect(envTargets('none', 'alice', env)).toBeNull();
   });
 });
