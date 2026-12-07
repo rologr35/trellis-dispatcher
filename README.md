@@ -9,7 +9,7 @@ The core never merges. See [What the core never does](#what-the-core-never-does)
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.1.1
+npm install github:rologr35/trellis-dispatcher#v0.1.2
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -152,6 +152,13 @@ When a held issue's dependencies all close, `start` decides what happens:
 
 When the hold could not take the run label off (GitHub failed, other than with a 404), the label is still on the issue once its dependencies close. The core then takes it off itself, and goes on as above: it puts it back, or alerts. A write of that release that fails is alerted once a day per issue, and tried again on the next tick.
 
+A person cancels a wait for a dependency, after which the core neither resumes nor alerts the issue:
+
+- with a stop mark in a trusted author's comment, which always works;
+- or by taking the run label off, while it is one the hold could not take off. The core judges this by its log and not by who sent the delivery, so it works when the token is the person's own.
+
+Either is logged as `wait withdrawn` and alerted. Putting the run label again starts over. A stop mark on an issue whose run is open closes that run only; a second one cancels the wait.
+
 ## The scheduled passes
 
 `scheduled(env, deps, now)` runs one cron tick. `now` is the tick's moment (the template passes `controller.scheduledTime`). The core's passes run first, in this order:
@@ -197,6 +204,8 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_RETRIED` | `retried` |
 | `OUTCOME_EXPIRED` | `expired` |
 | `OUTCOME_CLOSE_FAILED` | `close failed` |
+| `OUTCOME_RELEASING` | `releasing` |
+| `OUTCOME_RELEASE_FAILED` | `release failed` |
 | `OUTCOME_UNTRUSTED` | `untrusted plan` |
 | `OUTCOME_NO_TOKEN` | `no github token` |
 | `OUTCOME_NO_TARGET` | `no target` |
@@ -204,6 +213,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_UNBLOCKED` | `unblocked` |
 | `OUTCOME_UNBLOCK_FAILED` | `unblock failed` |
 | `OUTCOME_WITHDRAWN` | `withdrawn` |
+| `OUTCOME_WAIT_WITHDRAWN` | `wait withdrawn` |
 | `OUTCOME_ALERTED` | `alerted` |
 | `HOLD_WAITING` | `waiting for ` |
 | `HOLD_GATE` | `hard gate: ` |
@@ -240,6 +250,17 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.1.2
+
+No new migration.
+
+- A person cancels a wait for a dependency, with a stop mark or by taking off a run label the hold could not (see [Holds](#holds)).
+
+What a consumer may have to change:
+
+- An `EventStore` of your own adds `releaseTookLabel`.
+- `Words` and `Messages` carry `waitWithdrawn`.
 
 ### 0.1.1
 

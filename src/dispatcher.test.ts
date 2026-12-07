@@ -1,7 +1,7 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
+import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
@@ -1109,7 +1109,8 @@ describe('scheduled: a hold whose label removal failed', () => {
     const {h} = await stuck();
     await h.tick();
     expect(writes(h)).toEqual(['removeLabel', 'addLabel']);
-    expect(lastRow(h.store)).toMatchObject({kind: 'skip', issue: 7, outcome: OUTCOME_UNBLOCKED});
+    // The claim's row, written before the release's own row.
+    expect(h.store.rows.filter(row => row.issue === 7).at(-1)).toMatchObject({kind: 'skip', outcome: OUTCOME_UNBLOCKED});
     expect(await h.store.heldForDependency()).toEqual([]);
     expect(await (await h.send('issues', labeled())).text()).toBe('fired run-m');
   });
@@ -1192,6 +1193,124 @@ describe('scheduled: a hold whose label removal failed', () => {
     h.github.calls.length = 0;
     await h.tick();
     expect(writes(h)).toEqual([]);
+  });
+});
+
+describe('a withdrawn wait', () => {
+  /** Issue 7 held for #3 by a run label, which the hold took off unless `kept`. */
+  async function held(kept: boolean) {
+    const issues: NonNullable<FakeGithubData['issues']> = {7: {body: `Depends on: #3\n\n${PLAN}`, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}, 3: {open: true}};
+    const failing: NonNullable<FakeGithubData['failing']> = kept ? {removeLabel: 500} : {};
+    const h = harness({config: {start: 'label'}, github: {issues, failing}});
+    await h.send('issues', labeled());
+    expect(await h.store.heldForDependency()).toEqual([7]);
+    delete failing.removeLabel;
+    h.notifier.sent.length = 0;
+    h.github.calls.length = 0;
+    return {h, issues, failing};
+  }
+
+  const removal = (sender = 'alice') => labeled({action: 'unlabeled', labels: ['M'], sender});
+  const withdrawals = (h: Harness) => h.store.rows.filter(row => row.outcome === OUTCOME_WAIT_WITHDRAWN);
+  const added = (h: Harness) => h.github.calls.filter(call => call.method === 'addLabel');
+
+  it.each(['alice', 'token-owner'])('is written when %s takes off a run label the hold could not, and nothing resumes it', async (sender) => {
+    const {h, issues} = await held(true);
+    expect(await (await h.send('issues', removal(sender))).text()).toBe(`skipped: ${OUTCOME_WAIT_WITHDRAWN}`);
+    expect(withdrawals(h)).toMatchObject([{kind: 'skip', issue: 7, actor: sender}]);
+    expect(h.notifier.sent).toEqual([messages(h.config).waitWithdrawn({issue: 7})]);
+    issues[3] = {open: false};
+    await h.tick();
+    expect(added(h)).toEqual([]);
+    expect(fires(h.fetch)).toHaveLength(0);
+    expect(await h.store.heldForDependency()).toEqual([]);
+  });
+
+  it('is written once for a redelivered removal', async () => {
+    const {h} = await held(true);
+    await h.send('issues', removal(), 'd-removal');
+    await h.send('issues', removal(), 'd-removal');
+    expect(withdrawals(h)).toHaveLength(1);
+  });
+
+  it('is not written by the removal of a hold that took the label off', async () => {
+    const {h} = await held(false);
+    const rows = h.store.rows.length;
+    expect((await h.send('issues', removal('token-owner'))).status).toBe(204);
+    expect(h.store.rows).toHaveLength(rows);
+    expect(await h.store.heldForDependency()).toEqual([7]);
+  });
+
+  it('is not written by the removal of the release, delivered while it runs', async () => {
+    const {h, issues} = await held(true);
+    issues[3] = {open: false};
+    const remove = h.github.removeLabel.bind(h.github);
+    const answered: number[] = [];
+    h.github.removeLabel = async (issue, label) => {
+      const result = await remove(issue, label);
+      answered.push((await h.send('issues', removal('token-owner'))).status);
+      return result;
+    };
+    await h.tick();
+    expect(answered).toEqual([204]);
+    expect(withdrawals(h)).toEqual([]);
+    expect(added(h)).toHaveLength(1);
+  });
+
+  it('is not written by the removal of a release whose put-back failed', async () => {
+    const {h, issues, failing} = await held(true);
+    issues[3] = {open: false};
+    failing.addLabel = 500;
+    await h.tick();
+    expect((await h.send('issues', removal('token-owner'))).status).toBe(204);
+    expect(await h.store.heldForDependency()).toEqual([7]);
+  });
+
+  it('is written by a removal after a release that could not take the label off', async () => {
+    const {h, issues, failing} = await held(true);
+    issues[3] = {open: false};
+    failing.removeLabel = 500;
+    await h.tick();
+    await h.send('issues', removal());
+    expect(withdrawals(h)).toHaveLength(1);
+  });
+
+  it('leaves the label on when the release cannot log what it takes off', async () => {
+    const {h, issues} = await held(true);
+    issues[3] = {open: false};
+    const append = h.store.append.bind(h.store);
+    h.store.append = async (event) => {
+      if(event.outcome === OUTCOME_RELEASING) throw new Error('D1 down');
+      await append(event);
+    };
+    await h.tick();
+    expect(h.github.calls.filter(call => call.method === 'removeLabel' || call.method === 'addLabel')).toEqual([]);
+    expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_UNBLOCK_FAILED, detail: 'releasing not logged: Error: D1 down'});
+  });
+
+  it('is written by a trusted stop mark, with the lines after it', async () => {
+    const {h, issues} = await held(false);
+    await h.send('issue_comment', comment(`${TRELLIS_STOP_MARK}\nNot needed any more.`));
+    expect(withdrawals(h)).toMatchObject([{issue: 7, actor: 'alice', detail: 'Not needed any more.'}]);
+    issues[3] = {open: false};
+    await h.tick();
+    expect(added(h)).toEqual([]);
+  });
+
+  it('is not written by an untrusted stop mark', async () => {
+    const {h} = await held(false);
+    expect((await h.send('issue_comment', comment(TRELLIS_STOP_MARK, 'NONE'))).status).toBe(204);
+    expect(withdrawals(h)).toEqual([]);
+  });
+
+  it.each<[string, string, unknown]>([
+    ['the run label taken off', 'issues', labeled({action: 'unlabeled', labels: ['M']})],
+    ['a stop mark', 'issue_comment', comment(TRELLIS_STOP_MARK)]
+  ])('leaves %s on an open fire as the close it is', async (_name, event, payload) => {
+    const h = await started();
+    await h.store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`, detail: 'removeLabel 500 busy'});
+    expect(await (await h.send(event, payload)).text()).toBe('closed run-m');
+    expect(withdrawals(h)).toEqual([]);
   });
 });
 

@@ -1,7 +1,7 @@
 import {applyD1Migrations} from 'cloudflare:test';
 import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
-import {CLOSE_DELIVERY_PREFIX, D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, RETRY_DELIVERY_PREFIX} from './events';
+import {CLOSE_DELIVERY_PREFIX, D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
@@ -413,6 +413,35 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await store.holdKeptLabel(1)).toBe(true);
       expect(await store.holdKeptLabel(2)).toBe(false);
       expect(await store.holdKeptLabel(9)).toBe(false);
+    });
+  });
+
+  describe('releaseTookLabel', () => {
+    const wait = (issue: number) => store.append({kind: 'skip', issue, outcome: `${HOLD_WAITING}#6`, detail: 'removeLabel 500 busy'});
+    const row = (issue: number, outcome: string) => store.append({kind: 'skip', ref: releaseRef(issue), outcome});
+
+    it('answers whether the latest release since the hold took the label, not a failed one', async () => {
+      await wait(1);
+      expect(await store.releaseTookLabel(1)).toBe(false);
+      await row(1, OUTCOME_RELEASING);
+      await row(1, 'unblock failed');
+      expect(await store.releaseTookLabel(1)).toBe(true);
+      await row(1, OUTCOME_RELEASE_FAILED);
+      expect(await store.releaseTookLabel(1)).toBe(false);
+      await row(1, OUTCOME_RELEASING);
+      expect(await store.releaseTookLabel(1)).toBe(true);
+    });
+
+    it('starts over at a newer hold, and reads only the releases of the issue', async () => {
+      await row(1, OUTCOME_RELEASING);
+      expect(await store.releaseTookLabel(1)).toBe(false);
+      await wait(1);
+      await row(2, OUTCOME_RELEASING);
+      expect(await store.releaseTookLabel(1)).toBe(false);
+      await row(1, OUTCOME_RELEASING);
+      await wait(1);
+      expect(await store.releaseTookLabel(1)).toBe(false);
+      expect(await store.releaseTookLabel(9)).toBe(false);
     });
   });
 });

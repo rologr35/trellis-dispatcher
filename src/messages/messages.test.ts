@@ -160,6 +160,16 @@ describe('releaseFailed', () => {
   });
 });
 
+describe('waitWithdrawn', () => {
+  it('es', () => {
+    expect(es.waitWithdrawn({issue: 7})).toBe(`#7: se retiró su espera de una dependencia; el dispatcher ya no lo retoma\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.waitWithdrawn({issue: 7})).toBe(`#7: its wait for a dependency is withdrawn; the dispatcher will not resume it\n${URL_7}`);
+  });
+});
+
 describe('closeFailed', () => {
   it('es', () => {
     expect(es.closeFailed(7, 9, 'close 500')).toBe(`No se pudo cerrar #7 que la PR #9 declara: close 500\n${URL_7}`);

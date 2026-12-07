@@ -36,6 +36,7 @@ export const en: Words = {
   gateHoldNext: 'A person does it in their session: every `Gates:` line of the plan and its amendments counts, so an amendment does not lift it.',
   planHold: run => `The dispatcher does not fire ${run}: the plan has no \`Gates:\` line.`,
   planHoldNext: (run, notReady) => `An amendment adds it, \`Gates: none\` or the gates it touches; then \`${notReady}\` comes off and \`${run}\` goes on.`,
+  waitWithdrawn: 'its wait for a dependency is withdrawn; the dispatcher will not resume it',
   withdrawn: 'mandate withdrawn: the run stops at its next check; if it still opens a pull request, it is closed without merging',
   personStarts: 'a person starts every run'
 };

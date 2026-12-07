@@ -1,4 +1,4 @@
-import {CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
@@ -145,8 +145,19 @@ export class MemoryEventStore implements EventStore {
   }
 
   async holdKeptLabel(issue: number): Promise<boolean> {
-    const latest = this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(oldestFirst).at(-1);
-    return recordsKeptLabel(latest?.detail);
+    return recordsKeptLabel(this.#latestWait(issue)?.detail);
+  }
+
+  async releaseTookLabel(issue: number): Promise<boolean> {
+    const held = this.#latestWait(issue);
+    if(!held) return false;
+    const latest = this.rows.filter(row => row.kind === 'skip' && row.ref === releaseRef(issue)
+      && (row.outcome === OUTCOME_RELEASING || row.outcome === OUTCOME_RELEASE_FAILED) && isLater(row, held)).sort(oldestFirst).at(-1);
+    return latest?.outcome === OUTCOME_RELEASING;
+  }
+
+  #latestWait(issue: number): EventRow | undefined {
+    return this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(oldestFirst).at(-1);
   }
 
   async heldForDependency(): Promise<number[]> {
