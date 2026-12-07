@@ -183,8 +183,31 @@ export interface EventRow {
   actor: string | null;
 }
 
-/** The columns an event writes, in the order of `eventValues`. */
+/** The columns an event writes. */
 const EVENT_COLUMNS = ['kind', 'issue', 'ref', 'class', 'routine', 'session_url', 'outcome', 'detail', 'fire_text', 'actor'] as const;
+
+/** The columns of a row an event writes. */
+export type EventColumns = Pick<EventRow, typeof EVENT_COLUMNS[number]>;
+
+/**
+ * The columns an event writes, an absent field as NULL: the one mapping of an event to a row.
+ * @param event - The event
+ * @returns The columns
+ */
+export function columnsOf(event: DispatchEvent): EventColumns {
+  return {
+    kind: event.kind,
+    issue: event.issue ?? null,
+    ref: event.ref ?? null,
+    class: event.issueClass ?? null,
+    routine: event.routine ?? null,
+    session_url: event.sessionUrl ?? null,
+    outcome: event.outcome,
+    detail: event.detail ?? null,
+    fire_text: event.fireText ?? null,
+    actor: event.actor ?? null
+  };
+}
 
 /** The moment SQLite writes, in the form of `Date.toISOString`, so the two compare as strings. */
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -205,12 +228,13 @@ const NOT_CLOSED = `NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'finish' A
 const opensWith = (column: string) => `substr(${column}, 1, length(?)) = ?`;
 
 /**
- * The values of an event, in the order of `EVENT_COLUMNS`, an absent field as NULL.
+ * The values of an event, in the order of `EVENT_COLUMNS`.
  * @param event - The event
  * @returns The values
  */
 function eventValues(event: DispatchEvent): (string | number | null)[] {
-  return [event.kind, event.issue ?? null, event.ref ?? null, event.issueClass ?? null, event.routine ?? null, event.sessionUrl ?? null, event.outcome, event.detail ?? null, event.fireText ?? null, event.actor ?? null];
+  const columns = columnsOf(event);
+  return EVENT_COLUMNS.map(column => columns[column]);
 }
 
 /**
@@ -265,7 +289,7 @@ export class D1EventStore implements EventStore {
 
   async claim(deliveryId: string): Promise<boolean> {
     const result = await this.#db.prepare(`INSERT INTO events (kind, delivery_id, outcome) VALUES ('skip', ?1, '${OUTCOME_PENDING}')
-      ON CONFLICT (delivery_id) DO UPDATE SET outcome = '${OUTCOME_PENDING}', created_at = ${NOW}, alerted_at = NULL
+      ON CONFLICT (delivery_id) DO UPDATE SET kind = 'skip', outcome = '${OUTCOME_PENDING}', created_at = ${NOW}, alerted_at = NULL
       WHERE events.outcome = '${OUTCOME_REJECTED}'`).bind(deliveryId).run();
     return result.meta.changes > 0;
   }
@@ -312,7 +336,7 @@ export class D1EventStore implements EventStore {
 
   async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
     const {results} = await this.#db.prepare(`SELECT r.*,
-        (SELECT count(*) FROM events t WHERE substr(t.delivery_id, 1, length(?1 || r.id || ':')) = ?1 || r.id || ':') AS retries
+        (SELECT count(*) FROM events t WHERE t.delivery_id >= ?1 || r.id || ':' AND t.delivery_id < ?1 || r.id || ';') AS retries
       FROM events r
       WHERE r.kind = 'fire' AND r.outcome = '${OUTCOME_REJECTED}' AND r.routine IS NOT NULL AND r.fire_text IS NOT NULL
         AND r.created_at >= ?2 AND r.alerted_at IS NULL

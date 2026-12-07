@@ -98,6 +98,14 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(after).toMatchObject({id, outcome: OUTCOME_PENDING, alerted_at: null});
       expect(after.created_at > before.created_at).toBe(true);
     });
+
+    it('claims a rejected delivery again as a pending skip, which ends no hold', async () => {
+      await refused('d-1');
+      await store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`});
+      expect(await store.claim('d-1')).toBe(true);
+      expect((await rows())[0]).toMatchObject({kind: 'skip', outcome: OUTCOME_PENDING});
+      expect(await store.heldForDependency()).toEqual([7]);
+    });
   });
 
   describe('complete and append', () => {

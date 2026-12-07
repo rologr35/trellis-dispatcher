@@ -26,7 +26,19 @@ describe('FakeGithub', () => {
     const github = new FakeGithub({failing: {addLabel: 401, removeLabel: 500}});
     expect(await github.addLabel(1, 'x')).toMatchObject({ok: false, status: 401, invalidCredential: true});
     expect(await github.removeLabel(1, 'x')).toMatchObject({ok: false, status: 500});
-    expect((await github.removeLabel(1, 'x')).invalidCredential).toBeUndefined();
+    expect((await github.removeLabel(1, 'x')).invalidCredential).toBe(false);
+  });
+
+  it('flags a 403 as an invalid credential, unless the failure says otherwise', async () => {
+    const github = new FakeGithub({failing: {comment: 403, addLabel: {status: 403, invalidCredential: false}}});
+    expect(await github.comment(1, 'x')).toMatchObject({ok: false, status: 403, invalidCredential: true});
+    expect((await github.addLabel(1, 'x')).invalidCredential).toBe(false);
+  });
+
+  it('answers a 404 for a label not on an issue it knows', async () => {
+    const github = new FakeGithub({issues: {7: {labels: ['M']}}});
+    expect(await github.removeLabel(7, 'autonomy-run')).toMatchObject({ok: false, status: 404});
+    expect((await github.removeLabel(7, 'M')).ok).toBe(true);
   });
 });
 
@@ -46,6 +58,20 @@ describe('recordingFetch', () => {
   it('matches a pattern and answers its status', async () => {
     const fetch = recordingFetch([{path: /\/comments$/, status: 201, body: {}}]);
     expect((await fetch('https://api.github.com/repos/owner/repo/issues/7/comments', {method: 'POST', body: '{}'})).status).toBe(201);
+  });
+});
+
+describe('recordingFetch fixtures', () => {
+  it('matches a global pattern on every request, not every other one', async () => {
+    const fetch = recordingFetch([{path: /\/issues\/\d+$/g, body: {}}]);
+    expect((await fetch('https://api.github.com/repos/owner/repo/issues/1')).status).toBe(200);
+    expect((await fetch('https://api.github.com/repos/owner/repo/issues/1')).status).toBe(200);
+  });
+
+  it('answers a status with no body, as a 204, without a body', async () => {
+    const fetch = recordingFetch([{method: 'DELETE', path: '/repos/owner/repo/issues/1/labels/x', status: 204}]);
+    const api = new GithubApi('token', fetch, OPTIONS);
+    expect(await api.removeLabel(1, 'x')).toMatchObject({ok: true, status: 204});
   });
 });
 

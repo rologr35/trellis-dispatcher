@@ -1,4 +1,4 @@
-import {type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RETRIED, rejectedOf, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 
@@ -64,6 +64,7 @@ export class MemoryEventStore implements EventStore {
       return true;
     }
     if(existing.outcome !== OUTCOME_REJECTED) return false;
+    existing.kind = 'skip';
     existing.outcome = OUTCOME_PENDING;
     existing.created_at = this.#stamp();
     existing.alerted_at = null;
@@ -152,7 +153,7 @@ export class MemoryEventStore implements EventStore {
    * @param event - What it records
    * @param deliveryId - Its delivery, or null
    */
-  #insert(event: Pick<DispatchEvent, 'kind' | 'outcome'> & Partial<DispatchEvent>, deliveryId: string | null): void {
+  #insert(event: DispatchEvent, deliveryId: string | null): void {
     this.rows.push({
       id: this.#nextId++,
       created_at: this.#stamp(),
@@ -171,40 +172,30 @@ export class MemoryEventStore implements EventStore {
   }
 }
 
-/**
- * The columns an event writes, an absent field as null.
- * @param event - The event
- * @returns The columns
- */
-function columnsOf(event: Pick<DispatchEvent, 'kind' | 'outcome'> & Partial<DispatchEvent>): Omit<EventRow, 'id' | 'created_at' | 'delivery_id' | 'alerted_at'> {
-  return {
-    kind: event.kind,
-    issue: event.issue ?? null,
-    ref: event.ref ?? null,
-    class: event.issueClass ?? null,
-    routine: event.routine ?? null,
-    session_url: event.sessionUrl ?? null,
-    outcome: event.outcome,
-    detail: event.detail ?? null,
-    fire_text: event.fireText ?? null,
-    actor: event.actor ?? null
-  };
-}
-
 /** A call the fake GitHub client received. */
 export interface GithubCall {
   method: keyof GithubClient;
   args: unknown[];
 }
 
-/** What the fake GitHub client answers; anything left out answers as a GitHub with nothing in it. */
+/**
+ * A failure of the fake GitHub client: a status, which flags `invalidCredential` for a 401 or a
+ * 403 as the real client does for a token refused, or the status with the flag given.
+ */
+export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
+
+/**
+ * What the fake GitHub client answers. A read of an issue it does not hold answers a 404, and of
+ * comments or a search, nothing; a write succeeds, except taking off a label an issue it holds
+ * does not carry, which answers a 404 as GitHub does.
+ */
 export interface FakeGithubData {
   issues?: Record<number, Partial<GithubIssue>>;
   comments?: Record<number, GithubComment[]>;
   /** What every search answers. */
   search?: Partial<GithubIssue>[];
   /** Methods that fail, with the status they fail with. */
-  failing?: Partial<Record<keyof GithubClient, number>>;
+  failing?: Partial<Record<keyof GithubClient, FakeFailure>>;
 }
 
 /**
@@ -270,7 +261,10 @@ export class FakeGithub implements GithubClient {
   }
 
   async removeLabel(issue: number, label: string): Promise<GithubResult<null>> {
-    return this.#answer('removeLabel', [issue, label], () => null);
+    return this.#answer('removeLabel', [issue, label], () => {
+      const labels = this.#data.issues?.[issue]?.labels;
+      return labels && !labels.includes(label) ? undefined : null;
+    });
   }
 
   async search(query: string, pages = 1): Promise<GithubResult<GithubIssue[]>> {
@@ -287,7 +281,11 @@ export class FakeGithub implements GithubClient {
   #answer<T>(method: keyof GithubClient, args: unknown[], read: () => T | undefined): GithubResult<T> {
     this.calls.push({method, args});
     const failing = this.#data.failing?.[method];
-    if(failing !== undefined) return {ok: false, status: failing, error: `${method} failed`, ...failing === 401 ? {invalidCredential: true} : {}};
+    if(failing !== undefined) {
+      const status = typeof failing === 'number' ? failing : failing.status;
+      const invalidCredential = typeof failing === 'number' ? status === 401 || status === 403 : failing.invalidCredential;
+      return {ok: false, status, error: `${method} failed`, ...invalidCredential === undefined ? {} : {invalidCredential}};
+    }
     const data = read();
     return data === undefined ? {ok: false, status: 404, error: 'Not Found'} : {ok: true, status: 200, data};
   }
@@ -313,6 +311,9 @@ export interface RecordedRequest {
   body?: string;
 }
 
+/** The statuses a response cannot carry a body with. */
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
 /** A fetch that records each request it receives. */
 export type RecordingFetch = typeof fetch & {readonly requests: RecordedRequest[];};
 
@@ -331,9 +332,11 @@ export function recordingFetch(fixtures: readonly FetchFixture[] = []): Recordin
     requests.push({url: request.url, method: request.method, ...body === undefined ? {} : {body}});
     const {pathname} = new URL(request.url);
     const fixture = fixtures.find(each => (each.method === undefined || each.method.toUpperCase() === request.method)
-      && (typeof each.path === 'string' ? each.path === pathname : each.path.test(pathname)));
+      && (typeof each.path === 'string' ? each.path === pathname : pathname.search(each.path) !== -1));
     if(!fixture) return Response.json({message: 'Not Found'}, {status: 404});
-    return Response.json(fixture.body ?? null, {status: fixture.status ?? 200});
+    const status = fixture.status ?? 200;
+    if(NULL_BODY_STATUSES.has(status)) return new Response(null, {status});
+    return Response.json(fixture.body ?? null, {status});
   };
   return Object.assign(fake, {requests});
 }
