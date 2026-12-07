@@ -249,3 +249,15 @@ describe('the GitHub client of the dispatcher', () => {
     }
   });
 });
+
+describe('the fetch the client is given', () => {
+  it('is called with no this, as a Worker\'s global fetch requires', async () => {
+    // A Worker's fetch throws "Illegal invocation" when it is called as the method of another object.
+    const strictFetch = function(this: unknown) {
+      if(this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+      return Promise.resolve(Response.json({number: 12, title: 't', body: '', state: 'open', labels: []}));
+    } as unknown as typeof fetch;
+    const result = await new GithubApi(TOKEN, strictFetch, OPTIONS).issue(12);
+    expect(result).toMatchObject({ok: true, data: {number: 12}});
+  });
+});
