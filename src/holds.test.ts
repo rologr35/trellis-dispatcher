@@ -60,6 +60,11 @@ describe('readThread', () => {
     expect(await readThread(new FakeGithub({issues: {7: {}}, failing: {comments: 502}}), 7)).toEqual({ok: false, reason: 'thread unreadable: 502'});
     expect(await readThread(new FakeGithub(), 7)).toEqual({ok: false, reason: 'thread unreadable: 404'});
   });
+
+  it('flags a read refused for its credential', async () => {
+    expect(await readThread(new FakeGithub({issues: {7: {}}, failing: {issue: 401}}), 7)).toEqual({ok: false, reason: 'thread unreadable: 401', invalidCredential: true});
+    expect(await readThread(new FakeGithub({issues: {7: {}}, failing: {comments: 403}}), 7)).toEqual({ok: false, reason: 'thread unreadable: 403', invalidCredential: true});
+  });
 });
 
 describe('the trust of a plan', () => {

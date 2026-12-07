@@ -1,4 +1,5 @@
 import type {Locale} from './vocabulary';
+import {MIN_PENDING_AGE_MINUTES} from './time';
 
 /**
  * What a consumer tells the dispatcher about its project: every label, routine, pattern and time
@@ -56,7 +57,17 @@ export interface DispatcherConfig {
     closeDeclared: boolean;
   };
   sessionComment: boolean;
-  timings: {unclosedAfterHours: number; cronMinutes: number; maxRetries: number; retryWindowHours: number;};
+  timings: {
+    unclosedAfterHours: number;
+    cronMinutes: number;
+    maxRetries: number;
+    retryWindowHours: number;
+    /**
+     * How long a claim stays pending before the sweep expires it. The store never expires one
+     * younger than `MIN_PENDING_AGE_MINUTES`, so a lower value acts as that floor.
+     */
+    pendingAfterMinutes: number;
+  };
 }
 
 /** What a consumer passes: the required keys, and any default it changes. */
@@ -132,7 +143,8 @@ export const DEFAULTS = {
     unclosedAfterHours: 2,
     cronMinutes: 15,
     maxRetries: 8,
-    retryWindowHours: 12
+    retryWindowHours: 12,
+    pendingAfterMinutes: MIN_PENDING_AGE_MINUTES
   }
 } as const satisfies Omit<DispatcherConfig, 'repository' | 'labels' | 'routines' | 'targets'> & {labels: Omit<DispatcherConfig['labels'], 'run' | 'notReady'>;};
 

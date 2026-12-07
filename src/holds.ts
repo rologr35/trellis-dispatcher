@@ -42,13 +42,22 @@ const THREAD_UNREADABLE = 'thread unreadable: ';
  * Reads an issue and its comments.
  * @param github - The client
  * @param issue - The issue number
- * @returns The thread, or the reason of a read that failed
+ * @returns The thread, or the reason of a read that failed, flagged when GitHub refused the token
  */
-export async function readThread(github: GithubClient, issue: number): Promise<{ok: true; thread: IssueThread;} | {ok: false; reason: string;}> {
+export async function readThread(github: GithubClient, issue: number): Promise<{ok: true; thread: IssueThread;} | {ok: false; reason: string; invalidCredential?: true;}> {
   const [read, comments] = await Promise.all([github.issue(issue), github.comments(issue)]);
-  if(!read.ok || !read.data) return {ok: false, reason: `${THREAD_UNREADABLE}${read.status}`};
-  if(!comments.ok) return {ok: false, reason: `${THREAD_UNREADABLE}${comments.status}`};
+  const failed = !read.ok || !read.data ? read : comments.ok ? null : comments;
+  if(failed || !read.data) return unreadable(failed ?? read);
   return {ok: true, thread: {issue: read.data, comments: comments.data ?? []}};
+}
+
+/**
+ * The failure of a thread read, flagged when GitHub refused the token.
+ * @param failed - The read that failed
+ * @returns The failure
+ */
+function unreadable(failed: GithubResult<unknown>): {ok: false; reason: string; invalidCredential?: true;} {
+  return {ok: false, reason: `${THREAD_UNREADABLE}${failed.status}`, ...failed.invalidCredential ? {invalidCredential: true} : {}};
 }
 
 /**
@@ -109,7 +118,7 @@ function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | 
  * @param ctx - The configuration and the client
  * @returns The open ones, in the order the line names them
  */
-async function openDependencies(thread: IssueThread, ctx: HoldContext): Promise<number[]> {
+export async function openDependencies(thread: IssueThread, ctx: HoldContext): Promise<number[]> {
   const {issues} = dependenciesOf(thread.issue, thread.comments, ctx.config);
   const open: number[] = [];
   for(const issue of issues) {

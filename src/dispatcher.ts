@@ -1,18 +1,21 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
-import {notReadyLabel, REASONS} from './dependencies';
-import {type DispatchEvent, type EventStore, type FireQuery, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED} from './events';
+import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RETRIED, PULL_REF_PREFIX, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
-import {GithubApi, type GithubClient} from './github/api';
+import {GithubApi, type GithubClient, type GithubResult} from './github/api';
 import {branchIssue, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
-import {holdOf, type IssueThread, readThread} from './holds';
-import {type FinishReport, type Messages, messages, type Subject, WAIT_KINDS} from './messages';
+import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
+import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {timingSafeEqual} from './signature';
+import {HOUR_MS, MINUTE_MS} from './time';
 
 /**
  * The dispatcher's `fetch`: the GitHub webhook that fires a routine when a person puts the run
  * label on an issue, and closes the fire from what GitHub says; and the routes a run reports its
  * end and its waits to. Every decision is one row of the log, claimed by its delivery first.
+ * Its `scheduled`: the passes of a cron tick, which alert the fires that never closed, retry the
+ * refused ones and the declared closes that failed, and unblock the issues held for a dependency.
  */
 
 /** The Worker's bindings and secrets the core reads; a consumer's own pass through to its hooks and `targets`. */
@@ -61,6 +64,10 @@ export interface DispatcherHooks {
   onFireRefused?(subject: Subject, routine: string, status: number, ctx: Ctx): Promise<string | null>;
   /** Whether a refused fire waits for the retry pass unalerted, answered 200. */
   deferRefused?(status: number, ctx: Ctx): Promise<boolean>;
+  /** A started fire with no close past `timings.unclosedAfterHours`: true takes it, and the core marks it with no alert. */
+  onUnclosed?(fire: UnclosedFire, ctx: Ctx): Promise<boolean>;
+  /** The consumer's own passes of a cron tick, run after the core's, in this order. */
+  passes?: readonly Pass[];
   /** Every pull request delivery `parsePullRequestState` reads, redeliveries included. */
   onPullRequest?(state: PullRequestState, ctx: Ctx): Promise<void>;
   /**
@@ -70,9 +77,20 @@ export interface DispatcherHooks {
   onFinish?(finish: FinishReport, raw: Record<string, unknown>, ctx: Ctx): Promise<void>;
 }
 
+/** A pass of a cron tick. One that throws is logged, and the next runs. */
+export interface Pass {
+  name: string;
+  run(ctx: Ctx, now: Date): Promise<void>;
+}
+
 /** The dispatcher a Worker exports. */
 export interface Dispatcher {
   fetch(request: Request, env: DispatcherEnv, deps: Deps): Promise<Response>;
+  /**
+   * One cron tick: the core passes, then the hook passes.
+   * @param now - The tick's moment, which every cutoff and key of the tick counts from
+   */
+  scheduled(env: DispatcherEnv, deps: Deps, now: Date): Promise<void>;
 }
 
 /** GitHub refuses a request with no user agent. */
@@ -86,6 +104,15 @@ export const OUTCOME_NO_TARGET = 'no target';
 
 /** The outcome of a merged pull request whose declared issues the core closed. */
 export const OUTCOME_MERGED = 'merged';
+
+/** The outcome of a held issue whose run label the core put back, or whose unblocking it alerted. */
+export const OUTCOME_UNBLOCKED = 'unblocked';
+
+/** The outcome of an unblocking that failed, which the next tick tries again. */
+export const OUTCOME_UNBLOCK_FAILED = 'unblock failed';
+
+/** The outcome of an alert sent once under its delivery. */
+export const OUTCOME_ALERTED = 'alerted';
 
 /** The outcomes a run reports its end with. */
 export const FINISH_OUTCOMES = ['pr', 'planned', 'amended', 'noop', 'stopped', 'error'] as const;
@@ -126,15 +153,36 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     '/runs/finish': (request, ctx) => handleFinish(request, ctx, hooks),
     '/runs/waiting': (request, ctx) => handleWaiting(request, ctx)
   };
+  const contextOf = (env: DispatcherEnv, deps: Deps): Ctx => {
+    const token = typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN !== '' ? env.GITHUB_TOKEN : null;
+    const github = deps.github ?? (token === null ? null : new GithubApi(token, deps.fetch, {repository: config.repository, userAgent: USER_AGENT}));
+    return {config, env, deps, github, notifier, messages: catalogue};
+  };
+  const passes: readonly Pass[] = [
+    {name: 'expireStalePending', run: expireStalePending},
+    {name: 'sweepUnclosed', run: (ctx, now) => sweepUnclosed(ctx, now, hooks)},
+    {name: 'retryRejected', run: retryRejected},
+    {name: 'retryDeclaredCloses', run: retryDeclaredCloses},
+    {name: 'labelUnblocked', run: labelUnblocked},
+    ...hooks.passes ?? []
+  ];
   return {
     async fetch(request, env, deps) {
-      const token = typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN !== '' ? env.GITHUB_TOKEN : null;
-      const github = deps.github ?? (token === null ? null : new GithubApi(token, deps.fetch, {repository: config.repository, userAgent: USER_AGENT}));
-      const ctx: Ctx = {config, env, deps, github, notifier, messages: catalogue};
+      const ctx = contextOf(env, deps);
       const url = new URL(request.url);
       const route = Object.hasOwn(routes, url.pathname) ? routes[url.pathname] : undefined;
       if(route) return request.method === 'POST' ? route(request, ctx) : new Response('method not allowed', {status: 405});
       return await hooks.route?.(request, url, ctx) ?? new Response('not found', {status: 404});
+    },
+    async scheduled(env, deps, now) {
+      const ctx = contextOf(env, deps);
+      for(const pass of passes) {
+        try {
+          await pass.run(ctx, now);
+        } catch(err) {
+          console.error(`pass ${pass.name} failed: ${String(err)}`);
+        }
+      }
     }
   };
 }
@@ -266,9 +314,8 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
       const alert = await notify(ctx, ctx.messages.rejected(subject, routine, refusal, {minutes: ctx.config.timings.cronMinutes, max: ctx.config.timings.maxRetries}));
       detail = withNotifyFailure(refusal, alert);
     }
-  } else if(ctx.config.sessionComment && result.sessionUrl && subject.issue !== undefined && ctx.github) {
-    const written = await ctx.github.comment(subject.issue, ctx.messages.sessionLine(result.sessionUrl, routine, ctx.deps.now()));
-    if(!written.ok) detail = `session comment on #${subject.issue} failed: ${written.status} ${written.error ?? ''}`.trim();
+  } else {
+    detail = (await sessionComment(subject, result.sessionUrl, routine, ctx)).failure;
   }
   await record(dispatch.deliveryId, {
     kind: 'fire',
@@ -283,6 +330,20 @@ async function fire(dispatch: Dispatch, ctx: Ctx, hooks: DispatcherHooks): Promi
   }, ctx);
   if(deferred) return new Response(`deferred ${routine}`);
   return result.ok ? new Response(`fired ${routine}`) : new Response('fire rejected', {status: 502});
+}
+
+/**
+ * Comments the session line of a fire on its issue, when configured.
+ * @param subject - What the fire is about
+ * @param sessionUrl - Its session
+ * @param routine - Its routine
+ * @param ctx - The context
+ * @returns The failure of the comment for the row's detail, and whether GitHub refused the token
+ */
+async function sessionComment(subject: Subject, sessionUrl: string | undefined, routine: string, ctx: Ctx): Promise<{failure?: string; invalidCredential?: boolean;}> {
+  if(!ctx.config.sessionComment || !sessionUrl || subject.issue === undefined || !ctx.github) return {};
+  const written = await ctx.github.comment(subject.issue, ctx.messages.sessionLine(sessionUrl, routine, ctx.deps.now()));
+  return written.ok ? {} : {failure: `session comment on #${subject.issue} failed: ${failureOf(written)}`, invalidCredential: written.invalidCredential};
 }
 
 /**
@@ -374,7 +435,8 @@ async function closePull(branch: string, pull: number, deliveryId: string, ctx: 
 
 /**
  * Closes the issues a merged pull request declares that are still open, once per delivery. A
- * read or a close that fails is logged and alerted; it is not retried.
+ * read or a close that fails is logged and alerted, and its own `close failed` row is what the
+ * close retry pass of the cron tries again.
  * @param merged - The merged pull request
  * @param deliveryId - The delivery
  * @param ctx - The context
@@ -387,6 +449,7 @@ async function closeDeclared(merged: MergedChild, deliveryId: string, ctx: Ctx):
     return null;
   }
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
+  const ref = `${PULL_REF_PREFIX}${merged.pull}`;
   const closed: number[] = [];
   const failed: string[] = [];
   for(const issue of merged.closes) {
@@ -396,13 +459,14 @@ async function closeDeclared(merged: MergedChild, deliveryId: string, ctx: Ctx):
       if(read.data?.open) closed.push(issue);
       continue;
     }
-    const failure = `${result === read ? 'issue' : 'close'} ${result.status} ${result.error ?? ''}`.trim();
+    const failure = `${result === read ? 'issue' : 'close'} ${failureOf(result)}`;
     console.error(`closing #${issue} of pr #${merged.pull} failed: ${failure}`);
     const alert = await notify(ctx, ctx.messages.closeFailed(issue, merged.pull, failure));
     failed.push(withNotifyFailure(`failed #${issue}: ${failure}`, alert) ?? '');
+    await log({kind: 'skip', issue, ref, outcome: OUTCOME_CLOSE_FAILED, detail: failure}, ctx);
   }
   const detail = [closed.length > 0 ? `closed ${closed.map(each => `#${each}`).join(', ')}` : '', ...failed].filter(Boolean).join('; ');
-  await record(deliveryId, {kind: 'skip', ref: `pr#${merged.pull}`, outcome: OUTCOME_MERGED, detail: detail || undefined}, ctx);
+  await record(deliveryId, {kind: 'skip', ref, outcome: OUTCOME_MERGED, detail: detail || undefined}, ctx);
   return new Response(`${OUTCOME_MERGED} pr#${merged.pull}`);
 }
 
@@ -464,6 +528,203 @@ async function handleWaiting(request: Request, ctx: Ctx): Promise<Response> {
 }
 
 /**
+ * Expires the claims whose Worker is gone, so no hold or retry waits on them.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ */
+async function expireStalePending(ctx: Ctx, now: Date): Promise<void> {
+  const expired = await ctx.deps.store.expireStalePending(before(now, ctx.config.timings.pendingAfterMinutes * MINUTE_MS));
+  if(expired > 0) console.log(`expired ${expired} stale claim${expired === 1 ? '' : 's'}`);
+}
+
+/**
+ * Alerts each started fire that no close reached past `timings.unclosedAfterHours`, once.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ * @param hooks - The hooks
+ */
+async function sweepUnclosed(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<void> {
+  const hours = ctx.config.timings.unclosedAfterHours;
+  for(const fire of await ctx.deps.store.unclosedFires(before(now, hours * HOUR_MS))) {
+    if(await hooks.onUnclosed?.(fire, ctx)) await ctx.deps.store.markAlerted(fire.id);
+    else await alertAndMark(ctx, fire.id, ctx.messages.unclosed(fire, hours));
+  }
+}
+
+/**
+ * Sends each refused fire again, under a delivery per attempt, with the routine of its actor;
+ * gives up, alerted once, at `timings.maxRetries`.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ */
+async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
+  const {store} = ctx.deps;
+  const {maxRetries, retryWindowHours} = ctx.config.timings;
+  for(const fire of await store.rejectedFires(before(now, retryWindowHours * HOUR_MS))) {
+    const attempt = fire.retries + 1;
+    const retried: RetriedFire = {issue: fire.issue, ref: fire.ref, routine: fire.routine, fireText: fire.fireText};
+    if(attempt > maxRetries) {
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries}/${maxRetries}`));
+      continue;
+    }
+    const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
+    if(!await store.claim(deliveryId)) continue;
+    const row = {issue: fire.issue, ref: fire.ref, issueClass: fire.issueClass, routine: fire.routine, actor: fire.actor};
+    const target = ctx.config.targets(fire.routine, fire.actor, ctx.env);
+    if(target === null) {
+      await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_NO_TARGET}, ctx);
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, OUTCOME_NO_TARGET));
+      continue;
+    }
+    const result = await fireRoutine(target, fire.fireText, ctx.deps.fetch);
+    const refusal = result.ok ? undefined : `${result.status} ${result.error ?? ''}`.trim();
+    const comment = result.ok ? await sessionComment(retried, result.sessionUrl, fire.routine, ctx) : {};
+    await record(deliveryId, {kind: 'fire', ...row, sessionUrl: result.sessionUrl, outcome: result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED, detail: refusal ?? comment.failure, fireText: fire.fireText}, ctx);
+    if(comment.invalidCredential) await invalidToken(ctx, now);
+    if(result.ok) {
+      await store.markRetried(fire.id);
+      await notify(ctx, ctx.messages.retryAccepted(retried, attempt, result.sessionUrl));
+    } else if(attempt >= maxRetries) {
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${attempt}/${maxRetries})`));
+    }
+  }
+}
+
+/**
+ * Closes again each issue a merged pull request declares and whose close failed, reading it first
+ * so a failed read spends no attempt; gives up, alerted once, at `timings.maxRetries`.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ */
+async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
+  const {github} = ctx;
+  if(!github) {
+    console.error('retryDeclaredCloses: no github token');
+    return;
+  }
+  const {store} = ctx.deps;
+  const {maxRetries, retryWindowHours} = ctx.config.timings;
+  for(const failed of await store.failedCloses(before(now, retryWindowHours * HOUR_MS))) {
+    const {issue, pull} = failed;
+    const attempt = failed.retries + 1;
+    if(attempt > maxRetries) {
+      await alertAndMark(ctx, failed.id, ctx.messages.closeFailed(issue, pull, `${failed.retries}/${maxRetries}`));
+      continue;
+    }
+    const read = await github.issue(issue);
+    if(!read.ok || !read.data) {
+      if(read.invalidCredential) return invalidToken(ctx, now);
+      console.error(`retrying the close of #${issue}: issue ${failureOf(read)}`);
+      continue;
+    }
+    const deliveryId = `${CLOSE_DELIVERY_PREFIX}${failed.id}:${attempt}`;
+    if(!await store.claim(deliveryId)) continue;
+    const row = {issue, ref: `${PULL_REF_PREFIX}${pull}`};
+    const closed = read.data.open ? await github.close(issue) : read;
+    if(closed.ok) {
+      await store.markRetried(failed.id);
+      await record(deliveryId, {kind: 'skip', ...row, outcome: REASONS.closed}, ctx);
+      continue;
+    }
+    const failure = `close ${failureOf(closed)}`;
+    await record(deliveryId, {kind: 'skip', ...row, outcome: OUTCOME_CLOSE_FAILED, detail: failure}, ctx);
+    if(closed.invalidCredential) return invalidToken(ctx, now);
+    if(attempt >= maxRetries) await alertAndMark(ctx, failed.id, ctx.messages.closeFailed(issue, pull, `${failure} (${attempt}/${maxRetries})`));
+  }
+}
+
+/**
+ * Unblocks each issue held for a dependency whose dependencies all closed: at `start = label` it
+ * puts the run label back, and otherwise, or when the issue is a person's to start, it alerts once.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ */
+async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
+  const {github, config} = ctx;
+  if(!github) {
+    console.error('labelUnblocked: no github token');
+    return;
+  }
+  const {store} = ctx.deps;
+  for(const issue of await store.heldForDependency()) {
+    const read = await readThread(github, issue);
+    if(!read.ok) {
+      if(read.invalidCredential) return invalidToken(ctx, now);
+      console.error(`unblocking #${issue}: ${read.reason}`);
+      continue;
+    }
+    const {thread} = read;
+    if(!thread.issue.open) {
+      await log({kind: 'skip', issue, outcome: REASONS.closed}, ctx);
+      continue;
+    }
+    const verdict = dependencyVerdict(thread.issue, await openDependencies(thread, {...ctx, github}), config);
+    if(verdict.act === 'none') continue;
+    const deliveryId = `${UNBLOCK_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
+    if(!await store.claim(deliveryId)) continue;
+    const failed = (failure: string) => record(deliveryId, {kind: 'skip', ref: `${UNBLOCK_DELIVERY_PREFIX}#${issue}`, outcome: OUTCOME_UNBLOCK_FAILED, detail: failure}, ctx);
+    if(verdict.act === 'label' && config.start === 'label') {
+      const added = await github.addLabel(issue, config.labels.run);
+      if(!added.ok) {
+        await failed(`addLabel ${failureOf(added)}`);
+        if(added.invalidCredential) return invalidToken(ctx, now);
+        continue;
+      }
+      await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: `labelled ${config.labels.run}`}, ctx);
+      continue;
+    }
+    const reason = verdict.act === 'human' ? verdict.reason : ctx.messages.personStarts;
+    const alert = await notify(ctx, ctx.messages.unblocked({issue}, thread.issue.title, reason));
+    if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
+    else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
+  }
+}
+
+/**
+ * Alerts that GitHub refused the token, at most once a day.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ */
+async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
+  await alertOnce(ctx, `${INVALID_TOKEN_DELIVERY_PREFIX}${now.toISOString().slice(0, 10)}`, ctx.messages.invalidToken());
+}
+
+/**
+ * Sends an alert once per delivery: the claim decides who sends it, and its row says how it went.
+ * @param ctx - The context
+ * @param deliveryId - The delivery the alert is sent under
+ * @param message - The alert
+ * @returns Whether this call claimed it
+ */
+async function alertOnce(ctx: Ctx, deliveryId: string, message: string): Promise<boolean> {
+  if(!await ctx.deps.store.claim(deliveryId)) return false;
+  const alert = await notify(ctx, message);
+  await record(deliveryId, {kind: 'skip', outcome: OUTCOME_ALERTED, detail: withNotifyFailure(undefined, alert)}, ctx);
+  return true;
+}
+
+/**
+ * Sends an alert about a row and marks the row alerted when it went out, so a failed alert is sent
+ * again on the next tick and a sent one never.
+ * @param ctx - The context
+ * @param id - The row
+ * @param message - The alert
+ */
+async function alertAndMark(ctx: Ctx, id: number, message: string): Promise<void> {
+  if((await notify(ctx, message)).ok) await ctx.deps.store.markAlerted(id);
+}
+
+/**
+ * A moment some time before another.
+ * @param now - The moment
+ * @param ms - How long before
+ * @returns The earlier moment
+ */
+function before(now: Date, ms: number): Date {
+  return new Date(now.getTime() - ms);
+}
+
+/**
  * The JSON body of a request that carries the finish secret.
  * @param request - The request
  * @param ctx - The context
@@ -492,10 +753,30 @@ async function authorizedBody(request: Request, ctx: Ctx): Promise<Record<string
  * @param ctx - The context
  */
 async function record(deliveryId: string, event: DispatchEvent, ctx: Ctx): Promise<void> {
+  await written(() => ctx.deps.store.complete(deliveryId, event), deliveryId, event, ctx);
+}
+
+/**
+ * Appends a row of no delivery, logged and alerted when it cannot be written, as `record` does.
+ * @param event - The row
+ * @param ctx - The context
+ */
+async function log(event: DispatchEvent, ctx: Ctx): Promise<void> {
+  await written(() => ctx.deps.store.append(event), 'an appended row', event, ctx);
+}
+
+/**
+ * Writes a row; one that cannot be written is logged and alerted.
+ * @param write - The write
+ * @param what - What the row is, for the log
+ * @param event - The row
+ * @param ctx - The context
+ */
+async function written(write: () => Promise<void>, what: string, event: DispatchEvent, ctx: Ctx): Promise<void> {
   try {
-    await ctx.deps.store.complete(deliveryId, event);
+    await write();
   } catch(err) {
-    console.error(`writing the row of ${deliveryId} (${event.outcome}) failed: ${String(err)}`);
+    console.error(`writing the row of ${what} (${event.outcome}) failed: ${String(err)}`);
     await notify(ctx, ctx.messages.logFailed({issue: event.issue, ref: event.ref}, event.routine, event.outcome, String(err)));
   }
 }
@@ -528,6 +809,15 @@ function executorRoutines(config: DispatcherConfig): string[] {
  */
 function firstLines(lines: readonly string[]): string {
   return lines.map(line => line.trim()).filter(Boolean).slice(0, COMMENT_DETAIL_LINES).join(' ').slice(0, COMMENT_DETAIL_LENGTH);
+}
+
+/**
+ * What a GitHub call that failed says: its status and its error.
+ * @param result - The call's result
+ * @returns The failure
+ */
+function failureOf(result: GithubResult<unknown>): string {
+  return `${result.status} ${result.error ?? ''}`.trim();
 }
 
 function positiveInteger(value: unknown): boolean {

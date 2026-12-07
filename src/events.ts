@@ -21,8 +21,17 @@ export const OUTCOME_RETRIED = 'retried';
 /** A claim never completed, its Worker gone: what `expireStalePending` leaves. */
 export const OUTCOME_EXPIRED = 'expired';
 
+/** An issue a merged pull request declares and that could not be closed; the close retry pass reads these. */
+export const OUTCOME_CLOSE_FAILED = 'close failed';
+
 /** The delivery of a retry, as `retry:<id of the refused fire>:<attempt>`. */
 export const RETRY_DELIVERY_PREFIX = 'retry:';
+
+/** The delivery of a retry of a declared close, as `close:<id of the failed close>:<attempt>`. */
+export const CLOSE_DELIVERY_PREFIX = 'close:';
+
+/** The ref of a row about a pull request, as `pr#<n>`. */
+export const PULL_REF_PREFIX = 'pr#';
 
 /** The delivery of a run label put back once a dependency closed. */
 export const UNBLOCK_DELIVERY_PREFIX = 'unblock:';
@@ -107,6 +116,16 @@ export interface RejectedFire {
   actor?: string;
 }
 
+/** An issue a merged pull request declares and that could not be closed, which the close retry pass tries again. */
+export interface FailedClose {
+  id: number;
+  issue: number;
+  /** The pull request that declares it. */
+  pull: number;
+  /** How many retries of it were logged. */
+  retries: number;
+}
+
 /** What became of a delivery. */
 export interface DeliveryOutcome {
   outcome: string;
@@ -154,16 +173,25 @@ export interface EventStore {
   fireStatus(query: FireQuery): Promise<FireStatus>;
   /**
    * The refused fires since `cutoff` that the retry pass may send again, oldest first. A later
-   * fire of the same routine and subject hides one, unless that fire is a retry still refused.
+   * fire of the same routine and subject hides one, unless that fire is a retry still refused; a
+   * retry of it still pending hides it too, so two sweeps never retry it at once.
    * @param cutoff - The earliest moment a fire may have been refused
    * @returns The fires, each with its count of retries
    */
   rejectedFires(cutoff: Date): Promise<RejectedFire[]>;
   /**
-   * Marks a refused fire as retried. A row that is not rejected is left as it is.
+   * Marks a refused fire, or a failed close, as retried. Any other row is left as it is.
    * @param id - The row
    */
   markRetried(id: number): Promise<void>;
+  /**
+   * The declared closes that failed since `cutoff` and were never alerted nor retried, oldest
+   * first: the rows of outcome `close failed` with an issue and no delivery, which a retry's own
+   * row always carries.
+   * @param cutoff - The earliest moment a close may have failed
+   * @returns The failed closes, each with its count of retries
+   */
+  failedCloses(cutoff: Date): Promise<FailedClose[]>;
   /**
    * Expires the claims never completed, still pending from before `cutoff` and at least
    * `MIN_PENDING_AGE_MINUTES` old, whatever the cutoff: their Worker is gone. They take the
@@ -297,6 +325,20 @@ export function rejectedOf(row: EventRow, retries: number): RejectedFire {
   return compact({id: row.id, issue: optional(row.issue), ref: optional(row.ref), issueClass: optional(row.class), routine: row.routine ?? '', fireText: row.fire_text ?? '', retries, actor: optional(row.actor)});
 }
 
+/**
+ * A failed close's row as the close retry pass reads it.
+ * @param row - The row
+ * @param retries - How many retries of it were logged
+ * @returns The failed close
+ */
+export function failedCloseOf(row: EventRow, retries: number): FailedClose {
+  const ref = row.ref ?? '';
+  return {id: row.id, issue: row.issue ?? 0, pull: ref.startsWith(PULL_REF_PREFIX) ? Number(ref.slice(PULL_REF_PREFIX.length)) : 0, retries};
+}
+
+/** The rows whose delivery opens with `?1` followed by the id of `r` and a colon, by a range on the unique `delivery_id`. */
+const ATTEMPTS_OF = (alias: string) => `${alias}.delivery_id >= ?1 || r.id || ':' AND ${alias}.delivery_id < ?1 || r.id || ';'`;
+
 /** The store over the D1 table `events`. */
 export class D1EventStore implements EventStore {
 
@@ -358,11 +400,12 @@ export class D1EventStore implements EventStore {
 
   async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
     const {results} = await this.#db.prepare(`SELECT r.*,
-        (SELECT count(*) FROM events t WHERE t.delivery_id >= ?1 || r.id || ':' AND t.delivery_id < ?1 || r.id || ';') AS retries
+        (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')}) AS retries
       FROM events r
       WHERE r.kind = 'fire' AND r.outcome = '${OUTCOME_REJECTED}' AND r.routine IS NOT NULL AND r.fire_text IS NOT NULL
         AND r.created_at >= ?2 AND r.alerted_at IS NULL
         AND r.delivery_id IS NOT NULL AND substr(r.delivery_id, 1, length(?1)) <> ?1
+        AND NOT EXISTS (SELECT 1 FROM events p WHERE ${ATTEMPTS_OF('p')} AND p.outcome = '${OUTCOME_PENDING}')
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'fire' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${LATER_THAN}
           AND (l.outcome = '${OUTCOME_FIRED}' OR l.delivery_id IS NULL OR substr(l.delivery_id, 1, length(?1)) <> ?1))
       ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number;}>();
@@ -370,7 +413,16 @@ export class D1EventStore implements EventStore {
   }
 
   async markRetried(id: number): Promise<void> {
-    await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_RETRIED}' WHERE id = ? AND outcome = '${OUTCOME_REJECTED}'`).bind(id).run();
+    await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_RETRIED}' WHERE id = ? AND outcome IN ('${OUTCOME_REJECTED}', '${OUTCOME_CLOSE_FAILED}')`).bind(id).run();
+  }
+
+  async failedCloses(cutoff: Date): Promise<FailedClose[]> {
+    const {results} = await this.#db.prepare(`SELECT r.*, (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')}) AS retries
+      FROM events r
+      WHERE r.kind = 'skip' AND r.outcome = '${OUTCOME_CLOSE_FAILED}' AND r.issue IS NOT NULL AND r.delivery_id IS NULL
+        AND r.created_at >= ?2 AND r.alerted_at IS NULL
+      ORDER BY r.created_at, r.id`).bind(CLOSE_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number;}>();
+    return results.map(row => failedCloseOf(row, row.retries));
   }
 
   async expireStalePending(cutoff: Date): Promise<number> {

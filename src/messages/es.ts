@@ -32,10 +32,12 @@ export const es: Words = {
   logFailed: (outcome, error) => `no se pudo escribir el registro (${outcome}): ${error}`,
   sessionLine: (url, routine, at) => `Sesión de Claude: ${url} (${routine}, ${at})`,
   dependencyWait: (named, run, several) => `Esperando ${named}: vuelve a poner ${run} cuando ${several ? 'se cierren' : 'se cierre'}`,
+  dependencyWaitByItself: (named, run, several) => `Esperando ${named}: el dispatcher vuelve a poner ${run} cuando ${several ? 'se cierren' : 'se cierre'}`,
   gateHold: run => `El dispatcher no lanza ${run}: el plan nombra un hard gate, que nunca corre solo.`,
   emptyLine: '(línea vacía)',
   gateHoldNext: 'Lo hace una persona en su sesión: cada línea `Gates:` del plan y de sus enmiendas cuenta, así que una enmienda no la levanta.',
   planHold: run => `El dispatcher no lanza ${run}: el plan no lleva la línea \`Gates:\`.`,
   planHoldNext: (run, notReady) => `Una enmienda la añade, \`Gates: ninguno\` o los gates que toca; luego se quita \`${notReady}\` y se pone \`${run}\`.`,
-  withdrawn: 'mandato retirado: la corrida se detendrá en su siguiente comprobación; si aun así abre una PR, se cierra sin mezclar'
+  withdrawn: 'mandato retirado: la corrida se detendrá en su siguiente comprobación; si aun así abre una PR, se cierra sin mezclar',
+  personStarts: 'una persona arranca cada corrida'
 };
