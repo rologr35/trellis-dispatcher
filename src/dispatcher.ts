@@ -70,12 +70,14 @@ export interface DispatcherHooks {
   otherEvent?(event: string, payload: unknown, ctx: Ctx): Promise<Response | null>;
   /**
    * An `issues` or `issue_comment` delivery the core answered without claiming it, called after the
-   * core, for example: another label, an issue opened, the run label taken off with no fire to close,
-   * a comment created that is no stop mark, a comment edited or deleted, a stop mark by an untrusted
-   * author or with nothing to close. The payload says which. Its response is the answer, 204 for null. One the core claims while handling it, or finds claimed
-   * then, never reaches it, but the core can own the id from an earlier delivery of it (a stop mark
-   * redelivered once its fire closed): a hook that writes claims `delivery.id` first, through
-   * `ctx.deps.store`, and acts only when that claim answers true, so that one id is the core's or the hook's.
+   * core, for example: another label, an issue opened, the run label taken off with no fire to close
+   * and no wait to withdraw, a comment created that is no stop mark, a comment edited or deleted, a
+   * stop mark by an untrusted author or with no fire to close and no wait to withdraw. The payload
+   * says which. Its response is the answer, 204 for null. One the core claims while handling it, or
+   * finds claimed then, never reaches it, but the core can own the id from an earlier delivery of it
+   * (a stop mark redelivered once its fire closed): a hook that writes claims `delivery.id` first,
+   * through `ctx.deps.store`, and acts only when that claim answers true, so that one id is the
+   * core's or the hook's.
    */
   issueEvent?(delivery: GithubDelivery, ctx: Ctx): Promise<Response | null>;
   /**
