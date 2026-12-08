@@ -1,4 +1,4 @@
-import {CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {byEventOrder, CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, eventOrderOf, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
@@ -10,14 +10,23 @@ import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
  */
 
 /**
- * `later` was written after `earlier`: by moment, then by id within the same millisecond, as the
- * D1 store orders them.
+ * Orders rows oldest first, by the ordering of the log.
+ * @param a - One row
+ * @param b - The other
+ * @returns The sort order
+ */
+function byRowOrder(a: EventRow, b: EventRow): number {
+  return byEventOrder(eventOrderOf(a), eventOrderOf(b));
+}
+
+/**
+ * `later` was written after `earlier`, as the D1 store orders them.
  * @param later - One row
  * @param earlier - The other
  * @returns Whether `later` comes after
  */
 function isLater(later: EventRow, earlier: EventRow): boolean {
-  return later.created_at > earlier.created_at || (later.created_at === earlier.created_at && later.id > earlier.id);
+  return byRowOrder(later, earlier) > 0;
 }
 
 /**
@@ -28,16 +37,6 @@ function isLater(later: EventRow, earlier: EventRow): boolean {
  */
 function sameSubject(row: EventRow, other: EventRow): boolean {
   return (row.issue !== null && other.issue === row.issue) || (row.ref !== null && other.ref === row.ref);
-}
-
-/**
- * Orders rows oldest first.
- * @param a - One row
- * @param b - The other
- * @returns The sort order
- */
-function oldestFirst(a: EventRow, b: EventRow): number {
-  return isLater(a, b) ? 1 : isLater(b, a) ? -1 : 0;
 }
 
 /**
@@ -114,7 +113,7 @@ export class MemoryEventStore implements EventStore {
         && !this.rows.some(later => later.kind === 'fire' && later.routine === row.routine && sameSubject(row, later) && isLater(later, row)
           && (later.outcome === OUTCOME_FIRED || !isRetry(later)))
         && !this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_PENDING))
-      .sort(oldestFirst)
+      .sort(byRowOrder)
       .map(row => rejectedOf(row, this.#attempts(RETRY_DELIVERY_PREFIX, row).length));
   }
 
@@ -128,7 +127,7 @@ export class MemoryEventStore implements EventStore {
     return this.rows
       .filter(row => row.kind === 'skip' && row.outcome === OUTCOME_CLOSE_FAILED && row.issue !== null && row.delivery_id === null
         && row.created_at >= limit && row.alerted_at === null)
-      .sort(oldestFirst)
+      .sort(byRowOrder)
       .map(row => failedCloseOf(row, this.#attempts(CLOSE_DELIVERY_PREFIX, row).length));
   }
 
@@ -152,12 +151,12 @@ export class MemoryEventStore implements EventStore {
     const held = this.#latestWait(issue);
     if(!held) return false;
     const latest = this.rows.filter(row => row.kind === 'skip' && row.ref === releaseRef(issue)
-      && (row.outcome === OUTCOME_RELEASING || row.outcome === OUTCOME_RELEASE_FAILED) && isLater(row, held)).sort(oldestFirst).at(-1);
+      && (row.outcome === OUTCOME_RELEASING || row.outcome === OUTCOME_RELEASE_FAILED) && isLater(row, held)).sort(byRowOrder).at(-1);
     return latest?.outcome === OUTCOME_RELEASING;
   }
 
   #latestWait(issue: number): EventRow | undefined {
-    return this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(oldestFirst).at(-1);
+    return this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(byRowOrder).at(-1);
   }
 
   async heldForDependency(): Promise<number[]> {
@@ -183,7 +182,7 @@ export class MemoryEventStore implements EventStore {
    * @returns The rows
    */
   #started(): EventRow[] {
-    return this.rows.filter(row => row.kind === 'fire' && row.outcome === OUTCOME_FIRED && row.routine !== null).sort(oldestFirst);
+    return this.rows.filter(row => row.kind === 'fire' && row.outcome === OUTCOME_FIRED && row.routine !== null).sort(byRowOrder);
   }
 
   /**

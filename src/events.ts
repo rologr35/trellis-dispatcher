@@ -305,8 +305,54 @@ export function columnsOf(event: DispatchEvent): EventColumns {
 /** The moment SQLite writes, in the form of `Date.toISOString`, so the two compare as strings. */
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
-/** `l` is later than `r`: by moment, then by id within the same millisecond. */
-const LATER_THAN = '(l.created_at > r.created_at OR (l.created_at = r.created_at AND l.id > r.id))';
+/** An SQL identifier, as an alias of `events` in a query. */
+const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * The ordering of the log, in SQL: the row aliased `later` was written after the row aliased
+ * `earlier`, by moment, then by id within the same millisecond. `byEventOrder` is the same rule in
+ * TypeScript. For a consumer's own reads of `events`, as the core's.
+ * @param later - The alias of one row
+ * @param earlier - The alias of the other
+ * @returns The condition
+ * @throws Error when an alias is not an SQL identifier: the aliases are the query's, never input
+ */
+export function laterThanSql(later: string, earlier: string): string {
+  for(const alias of [later, earlier]) {
+    if(!SQL_IDENTIFIER.test(alias)) throw new Error(`alias ${JSON.stringify(alias)} is not an SQL identifier`);
+  }
+  return `(${later}.created_at > ${earlier}.created_at OR (${later}.created_at = ${earlier}.created_at AND ${later}.id > ${earlier}.id))`;
+}
+
+/** What orders a row of the log: its id, and the moment it was written (ISO 8601). */
+export interface EventOrderKey {
+  id: number;
+  createdAt: string;
+}
+
+/**
+ * The ordering of the log, in TypeScript: oldest first, by moment, then by id within the same
+ * millisecond, as `laterThanSql` orders rows in SQL.
+ * @param a - One row
+ * @param b - The other
+ * @returns Above 0 when `a` was written after `b`, below 0 when before, 0 for the same row
+ */
+export function byEventOrder(a: EventOrderKey, b: EventOrderKey): number {
+  if(a.createdAt !== b.createdAt) return a.createdAt > b.createdAt ? 1 : -1;
+  return a.id - b.id;
+}
+
+/**
+ * What orders a row as D1 answers it.
+ * @param row - The row
+ * @returns Its id and moment
+ */
+export function eventOrderOf(row: Pick<EventRow, 'id' | 'created_at'>): EventOrderKey {
+  return {id: row.id, createdAt: row.created_at};
+}
+
+/** `l` is later than `r`. */
+const LATER_THAN = laterThanSql('l', 'r');
 
 /** `l` is about what `r` is about: the same issue or the same ref. */
 const SAME_SUBJECT = '((r.issue IS NOT NULL AND l.issue = r.issue) OR (r.ref IS NOT NULL AND l.ref = r.ref))';
