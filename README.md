@@ -226,9 +226,9 @@ const dispatcher = createDispatcher(config, {hooks: {
 }});
 ```
 
-### Your own reads and calls
+## The ordering of the log
 
-Two rules of the core are exported, so your own code applies them as the core does:
+Two rules of the core are exported, so your own reads of `events` and your own calls to GitHub apply them as the core does:
 
 - The ordering of the log: a row is later than another by `created_at`, then by `id` within the same millisecond. In SQL, `laterThanSql('l', 'r')` is the condition that the row aliased `l` comes after the row aliased `r`. In TypeScript, `byEventOrder(a, b)` compares two `EventOrderKey`s (`{id, createdAt}`), oldest first, and `eventOrderOf(row)` reads a row of `events` as one.
 - The reading of a refused token: `refusesToken(response, text)` is true for a 401, and for a 403 that is not a rate limit, an archived repository or a locked issue. It is what sets `invalidCredential` on the core's own calls.
