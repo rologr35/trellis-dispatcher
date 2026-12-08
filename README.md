@@ -226,7 +226,7 @@ const dispatcher = createDispatcher(config, {hooks: {
 }});
 ```
 
-## The ordering of the log
+### Your own reads and calls
 
 Two rules of the core are exported, so your own reads of `events` and your own calls to GitHub apply them as the core does:
 
