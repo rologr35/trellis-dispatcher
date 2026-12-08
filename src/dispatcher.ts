@@ -70,11 +70,12 @@ export interface DispatcherHooks {
   otherEvent?(event: string, payload: unknown, ctx: Ctx): Promise<Response | null>;
   /**
    * An `issues` or `issue_comment` delivery the core answered without claiming it, called after the
-   * core: another label, an issue opened, a comment that is no stop mark, a stop mark with nothing to
-   * close. Its response is the answer, 204 for null. One the core claimed, or found claimed, never
-   * reaches it, but the core can own the id from an earlier delivery of it (a stop mark redelivered
-   * once its fire closed): a hook that writes claims `delivery.id` first, through `ctx.deps.store`,
-   * and acts only when that claim answers true, so that one id is the core's or the hook's.
+   * core: another label, an issue opened, the run label taken off with nothing to close or withdraw,
+   * a comment that is no stop mark, a stop mark by an untrusted author or with nothing to close. Its
+   * response is the answer, 204 for null. One the core claims while handling it, or finds claimed
+   * then, never reaches it, but the core can own the id from an earlier delivery of it (a stop mark
+   * redelivered once its fire closed): a hook that writes claims `delivery.id` first, through
+   * `ctx.deps.store`, and acts only when that claim answers true, so that one id is the core's or the hook's.
    */
   issueEvent?(delivery: GithubDelivery, ctx: Ctx): Promise<Response | null>;
   /**
@@ -97,7 +98,8 @@ export interface DispatcherHooks {
   /** The consumer's own passes of a cron tick, run after the core's, in this order. */
   passes?: readonly Pass[];
   /**
-   * Every pull request delivery `parsePullRequestState` reads, redeliveries included, after the core.
+   * A pull request delivery `parsePullRequestState` reads (one that wrote or ended a pull request),
+   * redeliveries included, after the core.
    * The core claims `delivery.id` whenever it closes something (a fire, declared issues), so a hook
    * that acts once per delivery claims `HOOK_DELIVERY_PREFIX + delivery.id` instead.
    */

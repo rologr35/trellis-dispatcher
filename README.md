@@ -186,7 +186,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
 | `deferRefused` | Whether a refused fire waits for the retry pass without an alert. |
 | `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
-| `onPullRequest` | Every pull request delivery, after the core, with its state and the delivery. |
+| `onPullRequest` | A pull request delivery `parsePullRequestState` reads, after the core, with its state and the delivery. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
@@ -196,8 +196,8 @@ The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It
 
 A Worker that handles GitHub events of its own hands them to `createDispatcher` through three hooks. Each receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`) read the shapes the core reads.
 
-- `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. That is another label than the run label, an issue opened, edited or closed, a comment that is no stop mark, and a stop mark with nothing to close. Its response is the answer, and null answers 204. It is called after the core, and never for a delivery the core claimed or found claimed.
-- `onPullRequest(state, ctx, delivery)`: every pull request delivery `parsePullRequestState` reads, redeliveries included, after the core.
+- `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. That is another label than the run label, an issue opened, edited or closed, the run label taken off with no fire to close and no wait to withdraw, a comment that is no stop mark, a stop mark by an author `trust` does not name, and a stop mark with nothing to close. Its response is the answer, and null answers 204. It is called after the core. A delivery the core claims while handling it, or finds claimed then, never reaches it; one whose id the core claimed on an earlier delivery can, so your own claim decides (below).
+- `onPullRequest(state, ctx, delivery)`: a pull request delivery that wrote or ended one (`opened`, `reopened`, `edited`, `closed`), the ones `parsePullRequestState` reads, redeliveries included, after the core. No hook sees the other `pull_request` actions.
 - `otherEvent(event, payload, ctx)`: an event the core does not read.
 
 The claim keeps one delivery from being decided twice, by the core or by your hook:
@@ -205,7 +205,7 @@ The claim keeps one delivery from being decided twice, by the core or by your ho
 - In `issueEvent`, claim `delivery.id` with `ctx.deps.store.claim` before you write, act only when it answers true, and write your row with `ctx.deps.store.complete`. The core can own the id from an earlier delivery of the same event, such as a stop mark redelivered once its fire closed, and then your claim answers false.
 - In `onPullRequest`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
 
-A row your hook writes is a row of the log, and the core's passes read it by its fields, not by who wrote it. A `skip` with an `issue` ends a wait for a dependency, as any later row of that issue does. A `fire` that is `rejected` is retried. A claim whose Worker dies before `complete` expires and is never taken again, as the core's own.
+A row your hook writes is a row of the log, and the core's passes read it by its fields, not by who wrote it. A `skip` with an `issue` ends a wait for a dependency, as any later row of that issue does. A `fire` that is `rejected` is retried. Complete every claim you take: a claim left pending is expired by the next tick, as if its Worker had died, and is never taken again.
 
 ```ts
 const dispatcher = createDispatcher(config, {hooks: {
@@ -213,13 +213,15 @@ const dispatcher = createDispatcher(config, {hooks: {
     const labeled = parseLabeled(delivery.payload, ctx.config.labels.classes);
     if(labeled?.label !== 'plan') return null;
     if(!await ctx.deps.store.claim(delivery.id)) return new Response('duplicate delivery');
-    // … fire the planning routine …
+    // … fire the planning routine, which reports its end to /runs/finish as the core's do …
     await ctx.deps.store.complete(delivery.id, {kind: 'fire', issue: labeled.issue, routine: 'plan', outcome: OUTCOME_FIRED});
     return new Response('planned');
   },
   async onPullRequest(state, ctx, delivery) {
-    if(state.state !== 'merged' || !await ctx.deps.store.claim(`${HOOK_DELIVERY_PREFIX}${delivery.id}`)) return;
+    const key = `${HOOK_DELIVERY_PREFIX}${delivery.id}`;
+    if(state.state !== 'merged' || !await ctx.deps.store.claim(key)) return;
     // … continue your pass from the merge, reading delivery.payload …
+    await ctx.deps.store.complete(key, {kind: 'skip', outcome: 'continued', detail: `pr #${state.pull}`});
   }
 }});
 ```

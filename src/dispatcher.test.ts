@@ -560,14 +560,17 @@ describe('onPullRequest', () => {
   it('claims a key of its own once per delivery, apart from the core\'s claim of the merge', async () => {
     const claims: boolean[] = [];
     const onPullRequest = vi.fn(async (_state: unknown, ctx: Ctx, delivery: GithubDelivery) => {
-      claims.push(await ctx.deps.store.claim(`${HOOK_DELIVERY_PREFIX}${delivery.id}`));
+      const key = `${HOOK_DELIVERY_PREFIX}${delivery.id}`;
+      const claimed = await ctx.deps.store.claim(key);
+      claims.push(claimed);
+      if(claimed) await ctx.deps.store.complete(key, {kind: 'skip', outcome: 'continued', detail: 'pr #20'});
     });
     const h = harness({hooks: {onPullRequest}, config: {pullRequest: {closeDeclared: true}}, github: {issues: {3: {open: true}}}});
     expect(await (await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}), 'pr-9')).text()).toBe('merged pr#20');
     expect(await (await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}), 'pr-9')).text()).toBe('duplicate delivery');
     expect(claims).toEqual([true, false]);
     expect(h.store.rows.find(row => row.delivery_id === 'pr-9')?.outcome).toBe('merged');
-    expect(h.store.rows.filter(row => row.delivery_id === `${HOOK_DELIVERY_PREFIX}pr-9`)).toHaveLength(1);
+    expect(h.store.rows.filter(row => row.delivery_id === `${HOOK_DELIVERY_PREFIX}pr-9`).map(row => row.outcome)).toEqual(['continued']);
   });
 });
 
