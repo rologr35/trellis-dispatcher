@@ -1,6 +1,6 @@
 {
   "name": "trellis-dispatcher",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "The dispatcher of trellis: fires a routine when an issue is labelled, logs it, and closes the fire from what GitHub says.",
   "license": "MIT",
   "type": "module",

@@ -9,7 +9,7 @@ The core never merges. See [What the core never does](#what-the-core-never-does)
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.1.2
+npm install github:rologr35/trellis-dispatcher#v0.2.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -106,7 +106,7 @@ The routes of the core, all `POST`:
 
 | Route | Who calls it | Body | Answers |
 |---|---|---|---|
-| `/github` | GitHub | A delivery, signed. `ping` answers `pong`. An event other than the three above goes to `hooks.otherEvent`, or is answered 204. | 401 on a bad signature, 400 on a delivery it cannot read, 502 when a fire is refused. |
+| `/github` | GitHub | A delivery, signed. `ping` answers `pong`. An `issues` or `issue_comment` delivery the core does not act on goes to `hooks.issueEvent`, and an event other than the three above to `hooks.otherEvent`; without the hook, either is answered 204. | 401 on a bad signature, 400 on a delivery it cannot read, 502 when a fire is refused. |
 | `/runs/finish` | A routine, at its end | `{issue?, ref?, routine, outcome, detail?, session_url?}`, one of `issue` or `ref`. `outcome` is one of `FINISH_OUTCOMES` (`src/dispatcher.ts`). | `recorded`, 401 without the bearer, 400 on a body out of shape. |
 | `/runs/waiting` | A cloud session that waits for a person | `{issue?, branch?, type, message, session_url?}`, one of `issue` or `branch`. `type` is a key of `WAIT_KINDS` (`src/messages/index.ts`). | 200, 401, 400, or 502 when the alert fails. |
 
@@ -179,17 +179,57 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 |---|---|
 | `route` | A route the core does not serve. |
 | `otherEvent` | A GitHub event the core does not read. |
+| `issueEvent` | An `issues` or `issue_comment` delivery the core did not claim. See [Your own GitHub events](#your-own-github-events). |
 | `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
 | `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
 | `deferRefused` | Whether a refused fire waits for the retry pass without an alert. |
 | `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
-| `onPullRequest` | Every pull request delivery. |
+| `onPullRequest` | Every pull request delivery, after the core, with its state and the delivery. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
 The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log. Every alert and comment text is in `src/messages/`, in `en` and `es`.
+
+## Your own GitHub events
+
+A Worker that handles GitHub events of its own hands them to `createDispatcher` through three hooks. Each receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`) read the shapes the core reads.
+
+- `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. That is another label than the run label, an issue opened, edited or closed, a comment that is no stop mark, and a stop mark with nothing to close. Its response is the answer, and null answers 204. It is called after the core, and never for a delivery the core claimed or found claimed.
+- `onPullRequest(state, ctx, delivery)`: every pull request delivery `parsePullRequestState` reads, redeliveries included, after the core.
+- `otherEvent(event, payload, ctx)`: an event the core does not read.
+
+The claim keeps one delivery from being decided twice, by the core or by your hook:
+
+- In `issueEvent`, claim `delivery.id` with `ctx.deps.store.claim` before you write, act only when it answers true, and write your row with `ctx.deps.store.complete`. The core can own the id from an earlier delivery of the same event, such as a stop mark redelivered once its fire closed, and then your claim answers false.
+- In `onPullRequest`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
+
+A row your hook writes is a row of the log, and the core's passes read it by its fields, not by who wrote it. A `skip` with an `issue` ends a wait for a dependency, as any later row of that issue does. A `fire` that is `rejected` is retried. A claim whose Worker dies before `complete` expires and is never taken again, as the core's own.
+
+```ts
+const dispatcher = createDispatcher(config, {hooks: {
+  async issueEvent(delivery, ctx) {
+    const labeled = parseLabeled(delivery.payload, ctx.config.labels.classes);
+    if(labeled?.label !== 'plan') return null;
+    if(!await ctx.deps.store.claim(delivery.id)) return new Response('duplicate delivery');
+    // … fire the planning routine …
+    await ctx.deps.store.complete(delivery.id, {kind: 'fire', issue: labeled.issue, routine: 'plan', outcome: OUTCOME_FIRED});
+    return new Response('planned');
+  },
+  async onPullRequest(state, ctx, delivery) {
+    if(state.state !== 'merged' || !await ctx.deps.store.claim(`${HOOK_DELIVERY_PREFIX}${delivery.id}`)) return;
+    // … continue your pass from the merge, reading delivery.payload …
+  }
+}});
+```
+
+### Your own reads and calls
+
+Two rules of the core are exported, so your own code applies them as the core does:
+
+- The ordering of the log: a row is later than another by `created_at`, then by `id` within the same millisecond. In SQL, `laterThanSql('l', 'r')` is the condition that the row aliased `l` comes after the row aliased `r`. In TypeScript, `byEventOrder(a, b)` compares two `EventOrderKey`s (`{id, createdAt}`), oldest first, and `eventOrderOf(row)` reads a row of `events` as one.
+- The reading of a refused token: `refusesToken(response, text)` is true for a 401, and for a 403 that is not a rate limit, an archived repository or a locked issue. It is what sets `invalidCredential` on the core's own calls.
 
 ## The log
 
@@ -251,6 +291,21 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.2.0
+
+No new migration.
+
+- `hooks.issueEvent` sees the `issues` and `issue_comment` deliveries the core does not claim (see [Your own GitHub events](#your-own-github-events)).
+- `hooks.onPullRequest` receives the delivery, with its payload and id, as a third argument.
+- The ordering of the log is exported: `laterThanSql`, `byEventOrder`, `eventOrderOf` and `EventOrderKey`.
+- The reading of a refused token is exported: `refusesToken`.
+
+What a consumer may have to change:
+
+- Nothing, unless it gives `issueEvent`: an `onPullRequest` of two arguments keeps working.
+- A hook that claims a pull request delivery claims `HOOK_DELIVERY_PREFIX` and the delivery's id, never the id itself.
+- A copy of the ordering of the log, or of the reading of a 403, can be replaced by the exports.
 
 ### 0.1.2
 
