@@ -1,7 +1,7 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
+import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
@@ -552,9 +552,22 @@ describe('onPullRequest', () => {
     await h.send('pull_request', pull({action: 'closed', merged: true}), 'pr-1');
     await h.send('pull_request', pull({action: 'closed', merged: true}), 'pr-1');
     expect(onPullRequest).toHaveBeenCalledTimes(2);
-    expect(onPullRequest).toHaveBeenCalledWith(expect.objectContaining({pull: 20, action: 'closed', state: 'merged'}), expect.anything());
+    expect(onPullRequest).toHaveBeenCalledWith(expect.objectContaining({pull: 20, action: 'closed', state: 'merged'}), expect.anything(), {event: 'pull_request', id: 'pr-1', payload: pull({action: 'closed', merged: true})});
     await h.send('pull_request', pull({action: 'labeled', label: 'x'}));
     expect(onPullRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('claims a key of its own once per delivery, apart from the core\'s claim of the merge', async () => {
+    const claims: boolean[] = [];
+    const onPullRequest = vi.fn(async (_state: unknown, ctx: Ctx, delivery: GithubDelivery) => {
+      claims.push(await ctx.deps.store.claim(`${HOOK_DELIVERY_PREFIX}${delivery.id}`));
+    });
+    const h = harness({hooks: {onPullRequest}, config: {pullRequest: {closeDeclared: true}}, github: {issues: {3: {open: true}}}});
+    expect(await (await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}), 'pr-9')).text()).toBe('merged pr#20');
+    expect(await (await h.send('pull_request', pull({action: 'closed', merged: true, body: 'Closes #3'}), 'pr-9')).text()).toBe('duplicate delivery');
+    expect(claims).toEqual([true, false]);
+    expect(h.store.rows.find(row => row.delivery_id === 'pr-9')?.outcome).toBe('merged');
+    expect(h.store.rows.filter(row => row.delivery_id === `${HOOK_DELIVERY_PREFIX}pr-9`)).toHaveLength(1);
   });
 });
 
@@ -1471,5 +1484,69 @@ describe('the context', () => {
     await createDispatcher(config, {hooks}).fetch(new Request('https://dispatcher.example/x'), {}, deps);
     expect(seen[0]).not.toBeNull();
     expect(seen[1]).toBeNull();
+  });
+});
+
+describe('issueEvent', () => {
+  /** An `issues` delivery that opened issue 9. */
+  const opened = {action: 'opened', sender: {login: 'alice'}, issue: {number: 9, state: 'open', labels: [], user: {login: 'alice'}, author_association: 'OWNER'}};
+
+  /** A hook that answers the event it saw. */
+  const answering = () => vi.fn(async (delivery: GithubDelivery) => new Response(`hook ${delivery.event}`));
+
+  it('sees, after the core, each issue delivery the core does not act on, with its delivery', async () => {
+    const issueEvent = answering();
+    const h = harness({hooks: {issueEvent}});
+    expect(await (await h.send('issues', labeled({label: 'plan'}), 'd-label')).text()).toBe('hook issues');
+    expect(await (await h.send('issues', opened, 'd-opened')).text()).toBe('hook issues');
+    expect(await (await h.send('issue_comment', comment('a thought'), 'd-comment')).text()).toBe('hook issue_comment');
+    expect(await (await h.send('issue_comment', comment(`${TRELLIS_STOP_MARK}\nstop`, 'NONE'), 'd-outsider')).text()).toBe('hook issue_comment');
+    expect(await (await h.send('issue_comment', comment(TRELLIS_STOP_MARK), 'd-nothing-open')).text()).toBe('hook issue_comment');
+    expect(issueEvent.mock.calls.map(([delivery]) => delivery.id)).toEqual(['d-label', 'd-opened', 'd-comment', 'd-outsider', 'd-nothing-open']);
+    expect(issueEvent).toHaveBeenCalledWith({event: 'issues', id: 'd-opened', payload: opened}, expect.objectContaining({config: expect.anything()}));
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('never sees a delivery the core claimed, won or found taken', async () => {
+    const issueEvent = answering();
+    const h = harness({hooks: {issueEvent}});
+    expect(await (await h.send('issues', labeled(), 'd-run')).text()).toBe('fired run-m');
+    expect(await (await h.send('issues', labeled(), 'd-run')).text()).toBe('duplicate delivery');
+    expect(await (await h.send('issue_comment', comment(TRELLIS_STOP_MARK), 'd-stop')).text()).toBe('closed run-m');
+    expect(issueEvent).not.toHaveBeenCalled();
+  });
+
+  it('sees a stop mark redelivered once its fire is closed, whose id its own claim finds taken', async () => {
+    const claims: boolean[] = [];
+    const issueEvent = vi.fn(async (delivery: GithubDelivery, ctx: Ctx) => {
+      claims.push(await ctx.deps.store.claim(delivery.id));
+      return null;
+    });
+    const h = await started({hooks: {issueEvent}});
+    expect(await (await h.send('issue_comment', comment(TRELLIS_STOP_MARK), 'd-stop')).text()).toBe('closed run-m');
+    expect((await h.send('issue_comment', comment(TRELLIS_STOP_MARK), 'd-stop')).status).toBe(204);
+    expect(claims).toEqual([false]);
+  });
+
+  it('writes once across a redelivery when it claims the delivery first', async () => {
+    const issueEvent = vi.fn(async (delivery: GithubDelivery, ctx: Ctx) => {
+      if(!await ctx.deps.store.claim(delivery.id)) return new Response('duplicate');
+      await ctx.deps.store.complete(delivery.id, {kind: 'skip', ref: 'plan', outcome: 'planned'});
+      return new Response('planned');
+    });
+    const h = harness({hooks: {issueEvent}});
+    expect(await (await h.send('issues', labeled({label: 'plan'}), 'd-plan')).text()).toBe('planned');
+    expect(await (await h.send('issues', labeled({label: 'plan'}), 'd-plan')).text()).toBe('duplicate');
+    expect(h.store.rows.map(row => [row.delivery_id, row.outcome])).toEqual([['d-plan', 'planned']]);
+  });
+
+  it('answers 204 without the hook, or when the hook answers null, as before', async () => {
+    for(const hooks of [{}, {issueEvent: async () => null}]) {
+      const h = harness({hooks});
+      expect((await h.send('issues', labeled({label: 'plan'}))).status).toBe(204);
+      expect((await h.send('issues', opened)).status).toBe(204);
+      expect((await h.send('issue_comment', comment('a thought'))).status).toBe(204);
+      expect((await h.send('issue_comment', comment(TRELLIS_STOP_MARK))).status).toBe(204);
+    }
   });
 });

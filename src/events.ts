@@ -33,6 +33,12 @@ export const CLOSE_DELIVERY_PREFIX = 'close:';
 /** The ref of a row about a pull request, as `pr#<n>`. */
 export const PULL_REF_PREFIX = 'pr#';
 
+/**
+ * The key a hook claims a pull request delivery under, as `hook:<delivery id>`: the core claims the
+ * delivery's own id whenever it closes something, and never a key with this prefix.
+ */
+export const HOOK_DELIVERY_PREFIX = 'hook:';
+
 /** The delivery of a run label put back once a dependency closed. */
 export const UNBLOCK_DELIVERY_PREFIX = 'unblock:';
 
