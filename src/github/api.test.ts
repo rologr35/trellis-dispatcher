@@ -1,5 +1,5 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
-import {GithubApi} from './api';
+import {GithubApi, refusesToken} from './api';
 
 const TOKEN = 'github-token';
 const OPTIONS = {repository: {owner: 'owner', name: 'repo'}, userAgent: 'trellis-dispatcher-test'};
@@ -259,5 +259,21 @@ describe('the fetch the client is given', () => {
     } as unknown as typeof fetch;
     const result = await new GithubApi(TOKEN, strictFetch, OPTIONS).issue(12);
     expect(result).toMatchObject({ok: true, data: {number: 12}});
+  });
+});
+
+describe('refusesToken', () => {
+  it.each<[string, number, string, Record<string, string>, boolean]>([
+    ['a 401', 401, 'Bad credentials', {}, true],
+    ['a 403 that names no other reason', 403, 'Resource not accessible by personal access token', {}, true],
+    ['a 403 of a spent primary rate limit', 403, '{}', {'x-ratelimit-remaining': '0'}, false],
+    ['a 403 that asks to retry after', 403, '{}', {'retry-after': '60'}, false],
+    ['a 403 of a secondary rate limit', 403, 'You have exceeded a secondary rate limit', {}, false],
+    ['a 403 of an archived repository', 403, 'Repository was archived so is read-only.', {}, false],
+    ['a 403 of a locked issue', 403, 'Unable to create comment because issue is locked.', {}, false],
+    ['a 404', 404, 'Not Found', {}, false],
+    ['a 500', 500, '', {}, false]
+  ])('reads %s', (_name, status, text, headers, refused) => {
+    expect(refusesToken(new Response(text, {status, headers}), text)).toBe(refused);
   });
 });

@@ -33,6 +33,12 @@ export const CLOSE_DELIVERY_PREFIX = 'close:';
 /** The ref of a row about a pull request, as `pr#<n>`. */
 export const PULL_REF_PREFIX = 'pr#';
 
+/**
+ * The key a hook claims a pull request delivery under, as `hook:<delivery id>`: the core claims the
+ * delivery's own id whenever it closes something, and never a key with this prefix.
+ */
+export const HOOK_DELIVERY_PREFIX = 'hook:';
+
 /** The delivery of a run label put back once a dependency closed. */
 export const UNBLOCK_DELIVERY_PREFIX = 'unblock:';
 
@@ -305,8 +311,51 @@ export function columnsOf(event: DispatchEvent): EventColumns {
 /** The moment SQLite writes, in the form of `Date.toISOString`, so the two compare as strings. */
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 
-/** `l` is later than `r`: by moment, then by id within the same millisecond. */
-const LATER_THAN = '(l.created_at > r.created_at OR (l.created_at = r.created_at AND l.id > r.id))';
+/** An SQL identifier, as an alias of `events` in a query. */
+const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * The ordering of the log, in SQL: the row aliased `later` was written after the row aliased
+ * `earlier`, by moment, then by id within the same millisecond. `byEventOrder` is the same rule in
+ * TypeScript. For a consumer's own reads of `events`, as the core's.
+ * @param later - The alias of one row
+ * @param earlier - The alias of the other
+ * @returns The condition
+ * @throws Error when an alias is not an SQL identifier: the aliases are the query's, never input
+ */
+export function laterThanSql(later: string, earlier: string): string {
+  for(const alias of [later, earlier]) {
+    if(!SQL_IDENTIFIER.test(alias)) throw new Error(`alias ${JSON.stringify(alias)} is not an SQL identifier`);
+  }
+  return `(${later}.created_at > ${earlier}.created_at OR (${later}.created_at = ${earlier}.created_at AND ${later}.id > ${earlier}.id))`;
+}
+
+/** What orders a row of the log: its id, and the moment it was written (ISO 8601). */
+export interface EventOrderKey {
+  id: number;
+  createdAt: string;
+}
+
+/**
+ * The ordering of the log, in TypeScript: oldest first, by moment, then by id within the same
+ * millisecond, as `laterThanSql` orders rows in SQL.
+ * @param a - One row
+ * @param b - The other
+ * @returns Above 0 when `a` was written after `b`, below 0 when before, 0 for the same row
+ */
+export function byEventOrder(a: EventOrderKey, b: EventOrderKey): number {
+  if(a.createdAt !== b.createdAt) return a.createdAt > b.createdAt ? 1 : -1;
+  return a.id - b.id;
+}
+
+/**
+ * What orders a row as D1 answers it.
+ * @param row - The row
+ * @returns Its id and moment
+ */
+export function eventOrderOf(row: Pick<EventRow, 'id' | 'created_at'>): EventOrderKey {
+  return {id: row.id, createdAt: row.created_at};
+}
 
 /** `l` is about what `r` is about: the same issue or the same ref. */
 const SAME_SUBJECT = '((r.issue IS NOT NULL AND l.issue = r.issue) OR (r.ref IS NOT NULL AND l.ref = r.ref))';
@@ -315,7 +364,7 @@ const SAME_SUBJECT = '((r.issue IS NOT NULL AND l.issue = r.issue) OR (r.ref IS 
 const STARTED = `r.kind = 'fire' AND r.outcome = '${OUTCOME_FIRED}' AND r.routine IS NOT NULL`;
 
 /** No finish closes the started fire `r`. */
-const NOT_CLOSED = `NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'finish' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${LATER_THAN})`;
+const NOT_CLOSED = `NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'finish' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${laterThanSql('l', 'r')})`;
 
 /** `column` opens with the text bound at `?`. */
 const opensWith = (column: string) => `substr(${column}, 1, length(?)) = ?`;
@@ -452,7 +501,7 @@ export class D1EventStore implements EventStore {
         AND r.created_at >= ?2 AND r.alerted_at IS NULL
         AND r.delivery_id IS NOT NULL AND substr(r.delivery_id, 1, length(?1)) <> ?1
         AND NOT EXISTS (SELECT 1 FROM events p WHERE ${ATTEMPTS_OF('p')} AND p.outcome = '${OUTCOME_PENDING}')
-        AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'fire' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${LATER_THAN}
+        AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'fire' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${laterThanSql('l', 'r')}
           AND (l.outcome = '${OUTCOME_FIRED}' OR l.delivery_id IS NULL OR substr(l.delivery_id, 1, length(?1)) <> ?1))
       ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number;}>();
     return results.map(row => rejectedOf(row, row.retries));
@@ -486,7 +535,7 @@ export class D1EventStore implements EventStore {
   async heldForDependency(): Promise<number[]> {
     const {results} = await this.#db.prepare(`SELECT DISTINCT r.issue FROM events r
       WHERE r.kind = 'skip' AND r.issue IS NOT NULL AND ${opensWith('r.outcome')}
-        AND NOT EXISTS (SELECT 1 FROM events l WHERE l.issue = r.issue AND ${LATER_THAN}
+        AND NOT EXISTS (SELECT 1 FROM events l WHERE l.issue = r.issue AND ${laterThanSql('l', 'r')}
           AND (l.kind = 'fire' OR (l.kind = 'skip' AND NOT ${opensWith("coalesce(l.outcome, '')")} AND coalesce(l.outcome, '') NOT IN ('${OUTCOME_PENDING}', '${OUTCOME_EXPIRED}'))))
       ORDER BY r.issue`).bind(HOLD_WAITING, HOLD_WAITING, HOLD_WAITING, HOLD_WAITING).all<{issue: number;}>();
     return results.map(row => row.issue);
@@ -499,7 +548,7 @@ export class D1EventStore implements EventStore {
 
   async releaseTookLabel(issue: number): Promise<boolean> {
     const row = await this.#db.prepare(`SELECT l.outcome FROM events l
-      JOIN (${latestWait('created_at, id')}) r ON ${LATER_THAN}
+      JOIN (${latestWait('created_at, id')}) r ON ${laterThanSql('l', 'r')}
       WHERE l.kind = 'skip' AND l.ref = ? AND l.outcome IN ('${OUTCOME_RELEASING}', '${OUTCOME_RELEASE_FAILED}')
       ORDER BY l.created_at DESC, l.id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING, releaseRef(issue)).first<Pick<EventRow, 'outcome'>>();
     return row?.outcome === OUTCOME_RELEASING;

@@ -52,12 +52,34 @@ export interface Ctx {
   messages: Messages;
 }
 
+/** A GitHub delivery as a hook receives it. */
+export interface GithubDelivery {
+  /** `X-GitHub-Event`. */
+  event: string;
+  /** `X-GitHub-Delivery`: the key the core claims the delivery under when it acts on it. */
+  id: string;
+  /** The body, parsed. */
+  payload: unknown;
+}
+
 /** What a consumer adds to the core; every hook is optional. */
 export interface DispatcherHooks {
   /** A route the core does not serve. */
   route?(request: Request, url: URL, ctx: Ctx): Promise<Response | null>;
   /** A GitHub event the core does not read. */
   otherEvent?(event: string, payload: unknown, ctx: Ctx): Promise<Response | null>;
+  /**
+   * An `issues` or `issue_comment` delivery the core answered without claiming it, called after the
+   * core, for example: another label, an issue opened, the run label taken off with no fire to close
+   * and no wait to withdraw, a comment created that is no stop mark, a comment edited or deleted, a
+   * stop mark by an untrusted author or with no fire to close and no wait to withdraw. The payload
+   * says which. Its response is the answer, 204 for null. One the core claims while handling it, or
+   * finds claimed then, never reaches it, but the core can own the id from an earlier delivery of it
+   * (a stop mark redelivered once its fire closed): a hook that writes claims `delivery.id` first,
+   * through `ctx.deps.store`, and acts only when that claim answers true, so that one id is the
+   * core's or the hook's.
+   */
+  issueEvent?(delivery: GithubDelivery, ctx: Ctx): Promise<Response | null>;
   /**
    * A reason to skip a run label, asked before its thread is read, and again after the read when the
    * issue then carries another class, with the labels and the class it carries now. It can thus be
@@ -77,8 +99,13 @@ export interface DispatcherHooks {
   onUnclosed?(fire: UnclosedFire, ctx: Ctx): Promise<boolean>;
   /** The consumer's own passes of a cron tick, run after the core's, in this order. */
   passes?: readonly Pass[];
-  /** Every pull request delivery `parsePullRequestState` reads, redeliveries included. */
-  onPullRequest?(state: PullRequestState, ctx: Ctx): Promise<void>;
+  /**
+   * A pull request delivery `parsePullRequestState` reads (`opened`, `reopened`, `edited`, `closed`),
+   * redeliveries included, after the core.
+   * The core claims `delivery.id` whenever it closes something (a fire, declared issues), so a hook
+   * that acts once per delivery claims `HOOK_DELIVERY_PREFIX + delivery.id` instead.
+   */
+  onPullRequest?(state: PullRequestState, ctx: Ctx, delivery: GithubDelivery): Promise<void>;
   /**
    * A run's report, after the core logged it, with the body as sent, but for one key: a `session_url`
    * off the cloud session host is blanked to undefined, and one the run did not send stays absent.
@@ -265,9 +292,10 @@ async function handleGithub(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   }
   const deliveryId = request.headers.get('X-GitHub-Delivery');
   if(!deliveryId) return new Response('missing delivery id', {status: 400});
-  if(event === 'issues') return fromIssue(payload, deliveryId, ctx, hooks);
-  if(event === 'issue_comment') return fromComment(payload, deliveryId, ctx);
-  return fromPullRequest(payload, deliveryId, ctx, hooks);
+  const delivery: GithubDelivery = {event, id: deliveryId, payload};
+  if(event === 'pull_request') return fromPullRequest(delivery, ctx, hooks);
+  const answered = event === 'issues' ? await fromIssue(payload, deliveryId, ctx, hooks) : await fromComment(payload, deliveryId, ctx);
+  return answered ?? await hooks.issueEvent?.(delivery, ctx) ?? noContent();
 }
 
 /**
@@ -276,19 +304,18 @@ async function handleGithub(request: Request, ctx: Ctx, hooks: DispatcherHooks):
  * @param deliveryId - Its id
  * @param ctx - The context
  * @param hooks - The hooks
- * @returns The answer
+ * @returns The answer, or null when the core did not claim the delivery
  */
-async function fromIssue(payload: unknown, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
+async function fromIssue(payload: unknown, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks): Promise<Response | null> {
   const {config} = ctx;
   const withdrawn = parseUnlabeled(payload, config.labels.classes);
   if(withdrawn) {
-    if(withdrawn.label !== config.labels.run) return noContent();
+    if(withdrawn.label !== config.labels.run) return null;
     return await closeFire({routines: executorRoutines(config), issue: withdrawn.issue}, 'stopped', ctx.messages.withdrawn, deliveryId, ctx)
-      ?? (await tookKeptLabel(withdrawn.issue, ctx.deps.store) ? await withdrawWait(withdrawn.issue, withdrawn.sender, undefined, deliveryId, ctx) : null)
-      ?? noContent();
+      ?? (await tookKeptLabel(withdrawn.issue, ctx.deps.store) ? await withdrawWait(withdrawn.issue, withdrawn.sender, undefined, deliveryId, ctx) : null);
   }
   const labeled = parseLabeled(payload, config.labels.classes);
-  if(!labeled || labeled.label !== config.labels.run) return noContent();
+  if(!labeled || labeled.label !== config.labels.run) return null;
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   return runLabel(labeled, deliveryId, ctx, hooks);
 }
@@ -469,17 +496,16 @@ async function closeFire(query: FireQuery, outcome: string, detail: string | und
  * @param payload - The delivery
  * @param deliveryId - Its id
  * @param ctx - The context
- * @returns The answer
+ * @returns The answer, or null when the core did not claim the delivery
  */
-async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Promise<Response> {
+async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Promise<Response | null> {
   const comment = parseIssueComment(payload);
-  if(!comment || !isTrusted(ctx.config, comment.author.association)) return noContent();
+  if(!comment || !isTrusted(ctx.config, comment.author.association)) return null;
   const [first, ...rest] = comment.body.split('\n');
-  if(!ctx.config.marks.stop.includes(first.trim())) return noContent();
+  if(!ctx.config.marks.stop.includes(first.trim())) return null;
   const detail = firstLines(rest) || undefined;
   return await closeFire({routines: executorRoutines(ctx.config), issue: comment.issue}, 'stopped', detail, deliveryId, ctx)
-    ?? await withdrawWait(comment.issue, comment.sender, detail, deliveryId, ctx)
-    ?? noContent();
+    ?? await withdrawWait(comment.issue, comment.sender, detail, deliveryId, ctx);
 }
 
 /**
@@ -510,13 +536,13 @@ async function withdrawWait(issue: number, sender: string, detail: string | unde
 /**
  * A `pull_request` delivery: one from an issue branch of this repository, never a fork's, opened or
  * labelled as configured, closes the run of its issue; a merge closes the issues it declares, when configured; and the hook sees it.
- * @param payload - The delivery
- * @param deliveryId - Its id
+ * @param delivery - The delivery
  * @param ctx - The context
  * @param hooks - The hooks
  * @returns The answer
  */
-async function fromPullRequest(payload: unknown, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
+async function fromPullRequest(delivery: GithubDelivery, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
+  const {id: deliveryId, payload} = delivery;
   const {pullRequest} = ctx.config;
   let response: Response | null = null;
   const labeled = parsePullRequestLabeled(payload);
@@ -527,7 +553,7 @@ async function fromPullRequest(payload: unknown, deliveryId: string, ctx: Ctx, h
   if(state?.action === 'opened' && state.sameRepository && pullRequest.closeOn.opened) response = await closePull(state.branch, state.pull, deliveryId, ctx);
   const merged = pullRequest.closeDeclared ? parseMergedChild(payload, pullRequest.issueBranch, ctx.config.repository) : null;
   if(merged?.merged) response = await closeDeclared(merged, deliveryId, ctx);
-  if(state) await hooks.onPullRequest?.(state, ctx);
+  if(state) await hooks.onPullRequest?.(state, ctx, delivery);
   return response ?? noContent();
 }
 
