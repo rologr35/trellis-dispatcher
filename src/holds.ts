@@ -108,7 +108,45 @@ function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | 
   const words = vocabulary(config.locale);
   const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => match[1].trim()));
   if(values.length === 0) return null;
-  return values.filter(value => !words.noGates.test(value));
+  return values.filter(value => !isNone(value, words.noGates));
+}
+
+/**
+ * Whether a `Gates:` value says the plan names no gate, read as trellis's `issue check` reads it
+ * (`gatesOf` of `scripts/issue-check.mjs`): its reasons in parentheses dropped, then its first
+ * sentence, split into names at commas and conjunctions; none when one name is left and it is the
+ * none word. A gate name with parentheses of its own is read without them, which can only name a gate.
+ * @param value - The value, trimmed
+ * @param none - The none word of the locale
+ * @returns Whether it is none
+ */
+function isNone(value: string, none: RegExp): boolean {
+  const names = withoutReasons(value).split(/\.(?:\s|$)/)[0].split(/,|\s(?:and|y|e)\s/)
+    .map(name => name.trim().replace(/^`(.*)`$/, '$1')).filter(Boolean);
+  return names.length === 1 && none.test(names[0]);
+}
+
+/**
+ * A value without the reasons it gives in parentheses: a `(` that follows a word and one or more
+ * spaces, with what follows it to its matching `)`, when what it holds has a letter or a digit.
+ * A port of `withoutReasons` of trellis's `scripts/issue-check.mjs`.
+ * @param value - The value
+ * @returns The value without them
+ */
+function withoutReasons(value: string): string {
+  let out = '';
+  for(let i = 0; i < value.length; i++) {
+    let end = -1;
+    if(value[i] === '(' && /[^\s,]\s+$/.test(out)) {
+      for(let depth = 0, j = i; j < value.length && end < 0; j++) {
+        if(value[j] === '(') depth++;
+        if(value[j] === ')' && --depth === 0) end = j;
+      }
+    }
+    if(end > i && /[\p{L}\p{N}]/u.test(value.slice(i, end))) i = end;
+    else out += value[i];
+  }
+  return out;
 }
 
 /**

@@ -119,6 +119,18 @@ describe('the gate hold', () => {
     expect(await holdOf(thread(`Gates: ${value}`), ctx)).toEqual({outcome: `${HOLD_GATE}${value}`});
   });
 
+  it.each(['none (no migration)', 'none. No migration, no secret.', 'none (see section 2. Details)', '`none`', 'None (a reason (nested))'])('reads %s as none, as trellis issue check does', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf())).toBeNull();
+  });
+
+  it.each(['ninguno (sin migración)', 'nada.', 'ninguna. Sin migración.'])('reads the Spanish %s as none', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf({}, configOf({locale: 'es'})))).toBeNull();
+  });
+
+  it.each(['deploy (prod)', 'none, deploy', 'none and deploy', 'none(reason)', 'none (', 'none ()', 'deploy. none'])('still holds %s, reported as written', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf())).toEqual({outcome: `${HOLD_GATE}${value}`});
+  });
+
   it('reports a gate by the name the plan wrote', async () => {
     const ctx = contextOf();
     expect(await holdOf(thread('Gates: __init__'), ctx)).toEqual({outcome: `${HOLD_GATE}__init__`});

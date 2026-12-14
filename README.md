@@ -141,7 +141,7 @@ Before it fires, the core reads the issue and its comments once. When no trusted
 - a trusted `Gates:` line names a gate: `hard gate: <gates>`;
 - the plan has no `Gates:` line: the first not-ready label is put on, and `plan incomplete: 1 item, no Gates line` is logged.
 
-Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding.
+Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding. A `Gates:` line names no gate when it says the none word, read as `trellis issue check` reads it: its reasons in parentheses dropped (`none (no migration)`), then its first sentence (`none. No migration.`), and then one name left, the none word (`none` in `en`; `ninguno`, `ninguna` or `nada` in `es`, a superset of trellis's `ninguno`). A list (`none, deploy`), an empty value, emphasis (`**none**`) and `none(reason)`, with no space, name a gate.
 
 `hooks.brake` can skip a run before the thread is read, and is asked again when the read shows another class. `hooks.hold` can hold it after the core's holds, and makes its own writes.
 
