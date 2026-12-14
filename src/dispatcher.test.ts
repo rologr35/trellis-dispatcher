@@ -292,6 +292,48 @@ describe('the decision on a run label', () => {
   });
 });
 
+describe('onNotReady', () => {
+  it('is called after the skip of a run label on an issue the delivery says carries a not-ready label', async () => {
+    const rows: (string | null | undefined)[] = [];
+    const onNotReady = vi.fn(async (_labeled: unknown, _label: string, ctx: Ctx) => {
+      rows.push((ctx.deps.store as MemoryEventStore).rows.at(-1)?.outcome);
+    });
+    const h = harness({hooks: {onNotReady}});
+    expect(await (await h.send('issues', labeled({labels: ['autonomy-run', 'M', 'not-ready']}))).text()).toBe('skipped: carries not-ready');
+    expect(onNotReady).toHaveBeenCalledTimes(1);
+    expect(onNotReady).toHaveBeenCalledWith(expect.objectContaining({issue: 7, labels: ['autonomy-run', 'M', 'not-ready']}), 'not-ready', expect.anything());
+    expect(rows).toEqual(['carries not-ready']);
+  });
+
+  it('is called when the read finds the not-ready label, with the labels the issue carries now', async () => {
+    const onNotReady = vi.fn(async () => undefined);
+    const h = harness({hooks: {onNotReady}, github: {issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M', 'not-ready']}}}});
+    expect(await (await h.send('issues', labeled())).text()).toBe('skipped: carries not-ready');
+    expect(onNotReady).toHaveBeenCalledWith(expect.objectContaining({issue: 7, labels: ['autonomy-run', 'M', 'not-ready']}), 'not-ready', expect.anything());
+  });
+
+  it('is not called for another skip, nor by a retry of an issue that carries the label', async () => {
+    const onNotReady = vi.fn(async () => undefined);
+    const h = harness({hooks: {onNotReady}});
+    await h.send('issues', labeled({labels: ['autonomy-run']}));
+    await h.send('issues', labeled({labels: ['autonomy-run', 'M', 'human']}));
+    const {h: retrying} = await refused({hooks: {onNotReady}});
+    await retrying.github.addLabel(7, 'not-ready');
+    await retrying.tick();
+    expect(lastRow(retrying.store)?.outcome).toBe(OUTCOME_WITHDRAWN);
+    expect(onNotReady).not.toHaveBeenCalled();
+  });
+
+  it('answers the skip when the hook throws, its row written', async () => {
+    const h = harness({hooks: {onNotReady: async () => {
+      throw new Error('boom');
+    }}});
+    expect(await (await h.send('issues', labeled({labels: ['autonomy-run', 'M', 'not-ready']}))).text()).toBe('skipped: carries not-ready');
+    expect(lastRow(h.store)).toMatchObject({kind: 'skip', outcome: 'carries not-ready'});
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('onNotReady'));
+  });
+});
+
 describe('the fire', () => {
   it('sends #n with the suffix, and logs it with its actor, text and session', async () => {
     const h = harness({hooks: {fireSuffix: async () => ' continuous'}});

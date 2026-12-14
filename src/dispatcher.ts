@@ -87,6 +87,12 @@ export interface DispatcherHooks {
    * can still stop it. A brake that limits runs counts the fires of the log, not its own answers.
    */
   brake?(labeled: LabeledIssue, ctx: Ctx): Promise<string | null>;
+  /**
+   * A run label skipped because the issue carries a `labels.notReady` label, after its skip is
+   * logged, with the issue (its labels as the delivery or the read that found the label says) and
+   * the first not-ready label it carries. The core sends no alert of its own. Never asked by a retry.
+   */
+  onNotReady?(labeled: LabeledIssue, label: string, ctx: Ctx): Promise<void>;
   /** A reason to hold a run label, asked after the core's holds. It makes its own writes. */
   hold?(thread: IssueThread, ctx: Ctx): Promise<string | null>;
   /** What follows `#<n>` in the text of a fire. */
@@ -189,7 +195,7 @@ const COMMENT_DETAIL_LENGTH = 200;
 const FINISH_DETAIL_LENGTH = 2000;
 
 /** What a label asks for: the routine to fire, or why nothing fires. */
-type Decision = {fire: true; issueClass: string; routine: string;} | {fire: false; reason: string; issueClass?: string;};
+type Decision = {fire: true; issueClass: string; routine: string;} | {fire: false; reason: string; issueClass?: string; notReady?: string;};
 
 /** A claimed delivery's fire. */
 interface Dispatch {
@@ -262,7 +268,7 @@ export function decide(labeled: LabeledIssue, config: DispatcherConfig): Decisio
   if(!labeled.open) return {fire: false, reason: REASONS.closed};
   if(labeled.assigned) return {fire: false, reason: REASONS.assigned};
   const notReady = notReadyLabel(labeled.labels, config);
-  if(notReady) return {fire: false, reason: REASONS.carries(notReady)};
+  if(notReady) return {fire: false, reason: REASONS.carries(notReady), notReady};
   if(labeled.classes.length !== 1) {
     return {fire: false, issueClass: labeled.classes.join(',') || undefined, reason: labeled.classes.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   }
@@ -364,7 +370,7 @@ async function tookKeptLabel(issue: number, store: EventStore): Promise<boolean>
 async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
   const subject = {issue: labeled.issue};
   const decision = decide(labeled, ctx.config);
-  if(!decision.fire) return skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx);
+  if(!decision.fire) return notReadyAfter(await skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx), decision, labeled, ctx, hooks);
   const delivered = {...subject, issueClass: decision.issueClass};
   const braked = await hooks.brake?.(labeled, ctx) ?? null;
   if(braked !== null) return skip(deliveryId, {...delivered, outcome: braked}, ctx);
@@ -376,7 +382,8 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
     // A label already off decides nothing, so its row names no `issue`: with one it would end a
     // dependency hold, such as the one whose own write took the label off.
     if(fresh.reason === REASONS.takenOff(ctx.config.labels.run)) return skip(deliveryId, {outcome: fresh.reason, detail: `#${labeled.issue}`}, ctx, undefined, subject);
-    return skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx);
+    const now = {...labeled, labels: read.thread.issue.labels};
+    return notReadyAfter(await skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx), fresh, now, ctx, hooks);
   }
   const {issueClass, routine} = fresh;
   if(issueClass !== decision.issueClass) {
@@ -393,6 +400,26 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   if(target === null) return skip(deliveryId, {...subject, issueClass, routine, outcome: OUTCOME_NO_TARGET, actor}, ctx, ctx.messages.noTarget(subject, routine));
   const suffix = await hooks.fireSuffix?.(ctx) ?? '';
   return fire({deliveryId, subject, issueClass, routine, target, text: `#${labeled.issue}${suffix}`, actor}, ctx, hooks);
+}
+
+/**
+ * Tells `hooks.onNotReady` of a run label skipped for a not-ready label, once its skip is logged.
+ * A hook that throws is logged: the delivery is claimed and decided, and its answer stands.
+ * @param response - The answer of the skip
+ * @param decision - What the run label was decided as
+ * @param labeled - The issue, with the labels the decision read
+ * @param ctx - The context
+ * @param hooks - The hooks
+ * @returns The answer of the skip
+ */
+async function notReadyAfter(response: Response, decision: Decision, labeled: LabeledIssue, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
+  if(decision.fire || decision.notReady === undefined || !hooks.onNotReady) return response;
+  try {
+    await hooks.onNotReady(labeled, decision.notReady, ctx);
+  } catch(err) {
+    console.error(`onNotReady of #${labeled.issue} failed: ${String(err)}`);
+  }
+  return response;
 }
 
 /**
