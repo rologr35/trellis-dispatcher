@@ -166,6 +166,9 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
 1. `expireStalePending`: expires claims older than `timings.pendingAfterMinutes`, so that no hold or retry waits on a Worker that is gone.
 2. `sweepUnclosed`: alerts once for each fire with no close after `timings.unclosedAfterHours`. `hooks.onUnclosed(fire, ctx)` is asked first; when it answers true, the hook has dealt with the fire and the core sends nothing.
 3. `retryRejected`: fires each refused fire again, with the routine of the person who labelled the issue, while the issue still asks for it. After `timings.maxRetries` attempts, it gives up and alerts once.
+   - While the same routine has a fire open on the same issue or ref, started within `timings.unclosedAfterHours`, the retry is withdrawn (`withdrawn`, `a fire of <routine> is open`): it never fires a routine twice on one subject. An older open fire is one `sweepUnclosed` treats as a run that died, and stops nothing; if your runs last longer, raise `timings.unclosedAfterHours`.
+   - `hooks.retryMandate` decides first whether the mandate of a fire still stands; without it, or when it answers undefined, the core reads the issue again and withdraws the retry when the run label would not fire it now.
+   - A refused retry asks `hooks.onFireRefused` and `hooks.deferRefused`, as a first fire does. A detail of `onFireRefused` logs the retry `retried` and ends it, unalerted. `deferRefused` answering true logs the retry `deferred`, unalerted, and spends no attempt; a first fire it defers stays `rejected`, since that is the outcome the pass lists. A deferred fire is retried on every tick, one row each, and a fire deferred at least once is given up, alerted once, on the last tick of `timings.retryWindowHours` if `maxRetries` has not come first.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
 5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
 
@@ -183,8 +186,9 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
-| `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
-| `deferRefused` | Whether a refused fire waits for the retry pass without an alert. |
+| `onFireRefused` | A refused fire, first or retried: a detail takes it over, logged as `retried`. |
+| `deferRefused` | Whether a refused fire waits for the retry pass without an alert; a deferred retry spends no attempt. |
+| `retryMandate` | A refused fire the retry pass is about to send: undefined leaves it to the core's reading against the run label, null fires it with no read, a reason withdraws it. |
 | `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
 | `onPullRequest` | A pull request delivery `parsePullRequestState` reads, after the core, with its state and the delivery. |
 | `onFinish` | A routine's report, after the core logged it. |
@@ -233,6 +237,28 @@ Two rules of the core are exported, so your own reads of `events` and your own c
 - The ordering of the log: a row is later than another by `created_at`, then by `id` within the same millisecond. In SQL, `laterThanSql('l', 'r')` is the condition that the row aliased `l` comes after the row aliased `r`. In TypeScript, `byEventOrder(a, b)` compares two `EventOrderKey`s (`{id, createdAt}`), oldest first, and `eventOrderOf(row)` reads a row of `events` as one.
 - The reading of a refused token: `refusesToken(response, text)` is true for a 401, and for a 403 that is not a rate limit, an archived repository or a locked issue. It is what sets `invalidCredential` on the core's own calls.
 
+## Dropping your own retry pass
+
+A consumer that kept a retry pass of its own in 0.2.0, or answered `rejectedFires` with an empty list so the core's pass did nothing, moves to the core's pass:
+
+1. Give `hooks.retryMandate` for the routines it fires from its own hooks. Answer undefined for the routines of `routines.executor`, so the core reads the run label for them, and for the rest answer null when the mandate stands or a reason when it is gone (for example, its own label taken off).
+
+   ```ts
+   async retryMandate(fire, ctx) {
+     if(Object.values(ctx.config.routines.executor).includes(fire.routine)) return undefined;
+     if(fire.issue === undefined || !ctx.github) return null;
+     const read = await ctx.github.issue(fire.issue);
+     if(!read.ok || !read.data) return null;
+     return read.data.labels.includes('plan') ? null : 'plan taken off';
+   }
+   ```
+
+2. Keep `onFireRefused` and `deferRefused`: the core now asks them on a retry too, and a deferred retry spends no attempt.
+3. Drop its own check for an open fire: the core withdraws a retry while the same routine has a fire open on the same subject.
+4. Stop overriding `rejectedFires`, and remove its own pass from `hooks.passes`.
+
+A fire its hooks log as `rejected`, with a delivery id and a `fireText`, is retried like the core's own.
+
 ## The log
 
 One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, skip or finish, and per delivery claimed. A delivery is claimed before it is decided, so a redelivery never fires twice. The outcomes the core writes, as `src/index.ts` exports them:
@@ -244,6 +270,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_FIRED` | `fired` |
 | `OUTCOME_REJECTED` | `rejected` |
 | `OUTCOME_RETRIED` | `retried` |
+| `OUTCOME_DEFERRED` | `deferred` |
 | `OUTCOME_EXPIRED` | `expired` |
 | `OUTCOME_CLOSE_FAILED` | `close failed` |
 | `OUTCOME_RELEASING` | `releasing` |

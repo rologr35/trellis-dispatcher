@@ -1,4 +1,4 @@
-import {byEventOrder, CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, eventOrderOf, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
+import {byEventOrder, CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, eventOrderOf, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
 import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
@@ -98,8 +98,10 @@ export class MemoryEventStore implements EventStore {
 
   async fireStatus(query: FireQuery): Promise<FireStatus> {
     const refs = query.refs ?? [];
+    const since = query.startedSince?.toISOString();
     const fires = this.#started().filter(row => query.routines.includes(row.routine ?? '')
-      && ((query.issue !== undefined && row.issue === query.issue) || (row.ref !== null && refs.includes(row.ref))));
+      && ((query.issue !== undefined && row.issue === query.issue) || (row.ref !== null && refs.includes(row.ref)))
+      && (since === undefined || row.created_at > since));
     const open = fires.find(row => !this.#closed(row));
     return open ? {open: unclosedOf(open), closed: false} : {closed: fires.length > 0};
   }
@@ -114,7 +116,10 @@ export class MemoryEventStore implements EventStore {
           && (later.outcome === OUTCOME_FIRED || !isRetry(later)))
         && !this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_PENDING))
       .sort(byRowOrder)
-      .map(row => rejectedOf(row, this.#attempts(RETRY_DELIVERY_PREFIX, row).length));
+      .map(row => {
+        const attempts = this.#attempts(RETRY_DELIVERY_PREFIX, row);
+        return rejectedOf(row, attempts.length, attempts.filter(attempt => attempt.outcome === OUTCOME_DEFERRED).length);
+      });
   }
 
   async markRetried(id: number): Promise<void> {

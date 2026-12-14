@@ -18,6 +18,9 @@ export const OUTCOME_REJECTED = 'rejected';
 /** A refused fire whose retry went through. */
 export const OUTCOME_RETRIED = 'retried';
 
+/** A retry refused that `deferRefused` holds for a later tick: it spends no attempt. Only a retry's own row carries it. */
+export const OUTCOME_DEFERRED = 'deferred';
+
 /** A claim never completed, its Worker gone: what `expireStalePending` leaves. */
 export const OUTCOME_EXPIRED = 'expired';
 
@@ -127,6 +130,8 @@ export interface FireQuery {
   routines: readonly string[];
   issue?: number;
   refs?: readonly string[];
+  /** Counts only the fires started strictly after this moment; every fire when absent. */
+  startedSince?: Date;
 }
 
 /** Where the fires of a query stand. */
@@ -147,6 +152,10 @@ export interface RejectedFire {
   fireText: string;
   /** How many retries of it were logged. */
   retries: number;
+  /** How many of `retries` were deferred, and so spent no attempt; 0 when absent. */
+  deferred?: number;
+  /** When it was refused, ISO 8601; without it, the retry pass sets no bound on a deferred fire. */
+  createdAt?: string;
   actor?: string;
 }
 
@@ -414,10 +423,11 @@ export function unclosedOf(row: EventRow): UnclosedFire {
  * A refused fire's row as the retry pass reads it.
  * @param row - The row
  * @param retries - How many retries of it were logged
+ * @param deferred - How many of them were deferred
  * @returns The fire
  */
-export function rejectedOf(row: EventRow, retries: number): RejectedFire {
-  return compact({id: row.id, issue: optional(row.issue), ref: optional(row.ref), issueClass: optional(row.class), routine: row.routine ?? '', fireText: row.fire_text ?? '', retries, actor: optional(row.actor)});
+export function rejectedOf(row: EventRow, retries: number, deferred: number): RejectedFire {
+  return compact({id: row.id, issue: optional(row.issue), ref: optional(row.ref), issueClass: optional(row.class), routine: row.routine ?? '', fireText: row.fire_text ?? '', retries, deferred, createdAt: row.created_at, actor: optional(row.actor)});
 }
 
 /**
@@ -486,8 +496,10 @@ export class D1EventStore implements EventStore {
       values.push(...refs);
     }
     if(query.routines.length === 0 || subjects.length === 0) return {closed: false};
+    const since = query.startedSince === undefined ? '' : ' AND r.created_at > ?';
+    if(query.startedSince !== undefined) values.push(query.startedSince.toISOString());
     const {results} = await this.#db.prepare(`SELECT r.*, ${NOT_CLOSED} AS open FROM events r
-      WHERE ${STARTED} AND r.routine IN (${query.routines.map(() => '?').join(', ')}) AND (${subjects.join(' OR ')})
+      WHERE ${STARTED} AND r.routine IN (${query.routines.map(() => '?').join(', ')}) AND (${subjects.join(' OR ')})${since}
       ORDER BY r.created_at, r.id`).bind(...values).all<EventRow & {open: number;}>();
     const open = results.find(row => row.open === 1);
     return open ? {open: unclosedOf(open), closed: false} : {closed: results.length > 0};
@@ -495,7 +507,8 @@ export class D1EventStore implements EventStore {
 
   async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
     const {results} = await this.#db.prepare(`SELECT r.*,
-        (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')}) AS retries
+        (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')}) AS retries,
+        (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')} AND t.outcome = '${OUTCOME_DEFERRED}') AS deferred
       FROM events r
       WHERE r.kind = 'fire' AND r.outcome = '${OUTCOME_REJECTED}' AND r.routine IS NOT NULL AND r.fire_text IS NOT NULL
         AND r.created_at >= ?2 AND r.alerted_at IS NULL
@@ -503,8 +516,8 @@ export class D1EventStore implements EventStore {
         AND NOT EXISTS (SELECT 1 FROM events p WHERE ${ATTEMPTS_OF('p')} AND p.outcome = '${OUTCOME_PENDING}')
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'fire' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${laterThanSql('l', 'r')}
           AND (l.outcome = '${OUTCOME_FIRED}' OR l.delivery_id IS NULL OR substr(l.delivery_id, 1, length(?1)) <> ?1))
-      ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number;}>();
-    return results.map(row => rejectedOf(row, row.retries));
+      ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number; deferred: number;}>();
+    return results.map(row => rejectedOf(row, row.retries, row.deferred));
   }
 
   async markRetried(id: number): Promise<void> {

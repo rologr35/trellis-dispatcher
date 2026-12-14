@@ -1,7 +1,7 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
 import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
@@ -962,6 +962,140 @@ describe('scheduled: retryRejected', () => {
     await h.store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
     await h.tick();
     expect(fires(h.fetch)).toHaveLength(1);
+  });
+
+  describe('retryMandate', () => {
+    /** A refused fire of the planning routine on issue 9, which carries no run label. */
+    async function planning(hooks?: DispatcherHooks): Promise<{h: Harness; id: number;}> {
+      const h = harness({hooks, github: {issues: {9: {body: PLAN, authorAssociation: 'OWNER', labels: ['plan']}}}});
+      await h.store.claim('d-plan');
+      await h.store.complete('d-plan', {kind: 'fire', issue: 9, routine: 'run-plan', outcome: OUTCOME_REJECTED, fireText: '#9 plan'});
+      return {h, id: lastRow(h.store)?.id ?? 0};
+    }
+
+    it('fires a fire whose mandate the hook says stands, with no read of the issue', async () => {
+      const {h, id} = await planning({retryMandate: async fire => (fire.routine === 'run-plan' ? null : undefined)});
+      await h.tick();
+      expect(fires(h.fetch).map(each => each.url)).toEqual(['https://fire.example/run-plan']);
+      expect(h.github.calls.map(call => call.method)).not.toContain('issue');
+      expect(h.store.rows.find(row => row.id === id)?.outcome).toBe(OUTCOME_RETRIED);
+    });
+
+    it('withdraws that fire against the run label without the hook, as before', async () => {
+      const {h} = await planning();
+      await h.tick();
+      expect(fires(h.fetch)).toEqual([]);
+      expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_WITHDRAWN, detail: '#9: autonomy-run taken off'});
+    });
+
+    it('withdraws a fire with the reason the hook gives, reading and firing nothing', async () => {
+      const {h, id} = await refused({hooks: {retryMandate: async () => 'plan label taken off'}});
+      const calls = h.github.calls.length;
+      await h.tick();
+      expect(fires(h.fetch)).toHaveLength(1);
+      expect(h.github.calls).toHaveLength(calls);
+      expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'skip', issue: null, outcome: OUTCOME_WITHDRAWN, detail: '#7: plan label taken off'});
+      expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
+      expect(h.notifier.sent).toEqual([]);
+    });
+
+    it('leaves a fire to the core when the hook answers undefined', async () => {
+      const {h} = await refused({hooks: {retryMandate: async () => undefined}});
+      await h.github.removeLabel(7, 'autonomy-run');
+      await h.tick();
+      expect(lastRow(h.store)).toMatchObject({outcome: OUTCOME_WITHDRAWN, detail: '#7: autonomy-run taken off'});
+    });
+  });
+
+  describe('an open fire', () => {
+    /** Issue 7 with an open fire logged first, then a refused fire of `run-m` on it. */
+    async function behindOpen(open: {issue?: number; routine?: string;} = {}): Promise<{h: Harness; id: number;}> {
+      const h = harness({fires: fireFixtures(503)});
+      await h.store.append({kind: 'fire', issue: open.issue ?? 7, routine: open.routine ?? 'run-m', outcome: OUTCOME_FIRED, sessionUrl: SESSION});
+      expect((await h.send('issues', labeled())).status).toBe(502);
+      const id = lastRow(h.store)?.id ?? 0;
+      h.deps.fetch = recordingFetch(fireFixtures());
+      h.notifier.sent.length = 0;
+      return {h, id};
+    }
+
+    it('withdraws a retry while the same routine has an open fire on the same issue', async () => {
+      const {h, id} = await behindOpen();
+      await h.tick();
+      expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>)).toEqual([]);
+      expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'skip', issue: null, outcome: OUTCOME_WITHDRAWN, detail: '#7: a fire of run-m is open'});
+      await h.tick();
+      expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>)).toEqual([]);
+      expect(h.notifier.sent).toEqual([]);
+    });
+
+    it.each([['another routine', {routine: 'run-s'}], ['another issue', {issue: 8}]])('fires a retry behind an open fire of %s', async (_case, open) => {
+      const {h} = await behindOpen(open);
+      await h.tick();
+      expect(fires(h.deps.fetch as ReturnType<typeof recordingFetch>)).toHaveLength(1);
+    });
+
+    it('counts an open fire only when it started after unclosedAfterHours before the tick', async () => {
+      const young = await behindOpen();
+      await young.h.tick(119);
+      expect(lastRow(young.h.store)?.outcome).toBe(OUTCOME_WITHDRAWN);
+      const stale = await behindOpen();
+      await stale.h.tick(120);
+      expect(fires(stale.h.deps.fetch as ReturnType<typeof recordingFetch>)).toHaveLength(1);
+    });
+  });
+
+  describe('the refusal hooks', () => {
+    it('lets onFireRefused take over a refused retry, logged retried and unalerted', async () => {
+      let take = false;
+      const {h, id} = await refused({hooks: {onFireRefused: async () => (take ? 'resumed at 11:00' : null)}});
+      take = true;
+      await h.tick();
+      expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:1`, kind: 'fire', outcome: OUTCOME_RETRIED, detail: '503 {"error":"busy"} | resumed at 11:00'});
+      expect(h.store.rows.find(row => row.id === id)?.outcome).toBe(OUTCOME_RETRIED);
+      expect(h.notifier.sent).toEqual([]);
+      await h.tick();
+      expect(fires(h.fetch)).toHaveLength(2);
+    });
+
+    it('spends no attempt on a deferred retry, and counts the accepted one as the first', async () => {
+      let defer = false;
+      const {h, id} = await refused({config: {timings: {maxRetries: 1}}, hooks: {deferRefused: async () => defer}});
+      defer = true;
+      await h.tick();
+      await h.tick();
+      expect(h.store.rows.filter(row => row.delivery_id?.startsWith(RETRY_DELIVERY_PREFIX)).map(row => [row.delivery_id, row.outcome])).toEqual([[`${RETRY_DELIVERY_PREFIX}${id}:1`, OUTCOME_DEFERRED], [`${RETRY_DELIVERY_PREFIX}${id}:2`, OUTCOME_DEFERRED]]);
+      expect(h.notifier.sent).toEqual([]);
+      h.deps.fetch = recordingFetch(fireFixtures());
+      await h.tick();
+      expect(lastRow(h.store)).toMatchObject({delivery_id: `${RETRY_DELIVERY_PREFIX}${id}:3`, outcome: OUTCOME_FIRED});
+      expect(h.notifier.sent).toEqual([messages(h.config).retryAccepted({issue: 7, routine: 'run-m', fireText: '#7'}, 1, SESSION)]);
+    });
+
+    it('gives up a deferred fire once, on the last tick of its window', async () => {
+      let defer = false;
+      const {h, id} = await refused({hooks: {deferRefused: async () => defer}});
+      defer = true;
+      await h.tick();
+      await h.tick(705 - 15);
+      expect(h.notifier.sent).toEqual([]);
+      await h.tick();
+      expect(h.notifier.sent).toEqual([messages(h.config).retryGivenUp({issue: 7, routine: 'run-m', fireText: '#7'}, '503 {"error":"busy"} (12h)')]);
+      expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
+      await h.tick();
+      expect(h.notifier.sent).toHaveLength(1);
+    });
+
+    it('gives up a fire deferred once and then refused, on the last tick of its window, before maxRetries', async () => {
+      let defer = false;
+      const {h} = await refused({hooks: {deferRefused: async () => defer}});
+      defer = true;
+      await h.tick();
+      defer = false;
+      await h.tick(705);
+      expect(lastRow(h.store)?.outcome).toBe(OUTCOME_REJECTED);
+      expect(h.notifier.sent).toEqual([messages(h.config).retryGivenUp({issue: 7, routine: 'run-m', fireText: '#7'}, '503 {"error":"busy"} (12h)')]);
+    });
   });
 });
 
