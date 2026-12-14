@@ -62,6 +62,8 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 | `LOCALE` | `locale` (`en` or `es`) |
 | `TIME_ZONE` | `timeZone` (IANA) |
 
+`amendmentHeading` says which trusted comments amend a plan: the first line of the comment must match it. Without it, a heading of any level that opens with the amendment word of the locale (`## Amendment …`, `## Enmienda …`) does. A string is read with no flags, so it is case-sensitive; a RegExp keeps its own, and one with `g` or `y` is refused. A project whose older amendments open in bold gives, for example, `/^(?:#{1,6}[ \t]+|\*\*)Amendment\b/i`.
+
 `timings` set the cadence of the scheduled passes:
 
 - `cronMinutes` must match the cron of `wrangler.jsonc`. `readConfig` cannot see the cron, so nothing ties the two.

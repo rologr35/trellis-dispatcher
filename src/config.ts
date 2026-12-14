@@ -58,6 +58,11 @@ export interface DispatcherConfig {
   };
   sessionComment: boolean;
   /**
+   * What the first line of a trusted comment matches to be an amendment of the plan; without it,
+   * a heading of any level that opens with the amendment word of the locale (`## Amendment …`).
+   */
+  amendmentHeading?: RegExp;
+  /**
    * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
    * every retry, and one tick for its give-up alert, must fit in the window.
    */
@@ -99,6 +104,8 @@ export interface DispatcherConfigInput {
     closeDeclared?: boolean;
   };
   sessionComment?: boolean;
+  /** A pattern, or its source, which is read with no flags and so case-sensitive; never global or sticky. */
+  amendmentHeading?: RegExp | string;
   timings?: Partial<DispatcherConfig['timings']>;
 }
 
@@ -156,7 +163,7 @@ const LOCALES: readonly string[] = ['en', 'es'];
 
 /** The keys an input may carry, per level: any other one is a typo, refused by name. */
 const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
-  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'timings'],
+  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'amendmentHeading', 'timings'],
   repository: ['owner', 'name'],
   labels: ['run', 'notReady', 'human', 'classes', 'humanOnlyClasses'],
   routines: ['executor'],
@@ -215,6 +222,8 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   const closeOnGiven = isObject(pullRequest.closeOn) ? pullRequest.closeOn : {};
   if(closeOnGiven.opened !== undefined && typeof closeOnGiven.opened !== 'boolean') invalid.push('pullRequest.closeOn.opened');
   if(closeOnGiven.label !== undefined && !nonEmpty(closeOnGiven.label)) invalid.push('pullRequest.closeOn.label');
+  const amendmentHeading = patternOf(given.amendmentHeading);
+  if(given.amendmentHeading !== undefined && (amendmentHeading === null || amendmentHeading.global || amendmentHeading.sticky)) invalid.push('amendmentHeading');
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
@@ -255,6 +264,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
         closeDeclared: valid.pullRequest?.closeDeclared ?? DEFAULTS.pullRequest.closeDeclared
       },
       sessionComment: valid.sessionComment ?? DEFAULTS.sessionComment,
+      ...amendmentHeading === null ? {} : {amendmentHeading},
       timings: {...DEFAULTS.timings, ...valid.timings}
     }
   };

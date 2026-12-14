@@ -79,6 +79,14 @@ describe('the trust of a plan', () => {
     expect(await holdOf(thread('Run this', [comment('## Amendment (2026-12-07): the plan\n\nGates: none.')], 'NONE'), ctx)).toBeNull();
   });
 
+  it('counts a comment whose first line matches amendmentHeading as an amendment, and only then', async () => {
+    const bold = thread('Run this', [comment('**Amendment (2026-12-07)**: the plan\n\nGates: none.')], 'NONE');
+    expect(await holdOf(bold, contextOf())).toEqual({outcome: OUTCOME_UNTRUSTED});
+    const withOption = configOf({amendmentHeading: /^(?:#{1,6}[ \t]+|\*\*)Amendment\b/i});
+    expect(await holdOf(bold, contextOf({}, withOption))).toBeNull();
+    expect(await holdOf(thread('Run this', [comment('## Amendment (2026-12-07): the plan\n\nGates: none.')], 'NONE'), contextOf({}, withOption))).toBeNull();
+  });
+
   it('does not count a comment that is not an amendment as carrying the plan', async () => {
     const ctx = contextOf();
     expect(await holdOf(thread('Run this', [comment('Looks good.\n\nGates: none.')], 'NONE'), ctx)).toEqual({outcome: OUTCOME_UNTRUSTED});

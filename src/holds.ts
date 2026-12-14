@@ -86,11 +86,11 @@ export async function holdOf(thread: IssueThread, ctx: HoldContext): Promise<Hol
  * The texts a plan is read from: the body when a trusted author wrote it, and every amendment a
  * trusted author wrote, which is how a person makes an outsider's issue a plan.
  * @param thread - The issue and its comments
- * @param config - The locale and the trusted associations
+ * @param config - The locale, the trusted associations and the amendment heading
  * @returns The texts, or null when nobody trusted wrote or amended the plan
  */
 function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | null {
-  const heading = amendmentHeading(vocabulary(config.locale).amendment);
+  const heading = config.amendmentHeading ?? amendmentHeading(vocabulary(config.locale).amendment);
   const amendments = thread.comments.filter(each => isTrusted(config, each.authorAssociation) && heading.test(firstLine(each.body))).map(each => each.body);
   if(isTrusted(config, thread.issue.authorAssociation)) return [thread.issue.body, ...amendments];
   return amendments.length > 0 ? amendments : null;
