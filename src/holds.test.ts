@@ -135,6 +135,14 @@ describe('the gate hold', () => {
     expect(await holdOf(thread(`Gates: ${value}`), contextOf({}, configOf({locale: 'es'})))).toBeNull();
   });
 
+  it('reads only the none words noGates gives, the tail still read as trellis reads it', async () => {
+    const narrow = contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i}));
+    expect(await holdOf(thread('Gates: ninguno (sin migración)'), narrow)).toBeNull();
+    expect(await holdOf(thread('Gates: Ninguno. Sin migración.'), narrow)).toBeNull();
+    expect(await holdOf(thread('Gates: nada'), contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i})))).toEqual({outcome: `${HOLD_GATE}nada`});
+    expect(await holdOf(thread('Gates: ninguna (x)'), contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i})))).toEqual({outcome: `${HOLD_GATE}ninguna (x)`});
+  });
+
   it.each(['deploy (prod)', 'none, deploy', 'none and deploy', 'none(reason)', 'none (', 'none ()', 'deploy. none'])('still holds %s, reported as written', async (value) => {
     expect(await holdOf(thread(`Gates: ${value}`), contextOf())).toEqual({outcome: `${HOLD_GATE}${value}`});
   });

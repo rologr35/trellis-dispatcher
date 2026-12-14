@@ -101,14 +101,14 @@ function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | 
  * empty one names a gate too, and so does a malformed one: emphasis around the none word
  * (`*none`, `**none**`) is not the none word, and the value is reported as the plan wrote it.
  * @param plan - The texts
- * @param config - The locale
+ * @param config - The locale, and the none words when it gives them
  * @returns The gates named, empty when every line says none, or null when no text has the line
  */
 function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | null {
   const words = vocabulary(config.locale);
   const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => match[1].trim()));
   if(values.length === 0) return null;
-  return values.filter(value => !isNone(value, words.noGates));
+  return values.filter(value => !isNone(value, config.noGates ?? words.noGates));
 }
 
 /**

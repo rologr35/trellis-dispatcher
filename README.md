@@ -64,6 +64,8 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 
 `amendmentHeading` says which trusted comments amend a plan: the first line of the comment must match it. Without it, a heading of any level that opens with the amendment word of the locale (`## Amendment …`, `## Enmienda …`) does. A string is read with no flags, so it is case-sensitive; a RegExp keeps its own, and one with `g` or `y` is refused. A project whose older amendments open in bold gives, for example, `/^(?:#{1,6}[ \t]+|\*\*)Amendment\b/i`.
 
+`noGates` says which words of a `Gates:` line name no gate, read as `amendmentHeading` is. Without it, the none words of the locale count (see [Holds](#holds)). A project whose own guard counts only `ninguno` gives `/^ninguno$/i`, so the core never fires a plan that guard holds.
+
 `timings` set the cadence of the scheduled passes:
 
 - `cronMinutes` must match the cron of `wrangler.jsonc`. `readConfig` cannot see the cron, so nothing ties the two.
@@ -143,7 +145,7 @@ Before it fires, the core reads the issue and its comments once. When no trusted
 - a trusted `Gates:` line names a gate: `hard gate: <gates>`;
 - the plan has no `Gates:` line: the first not-ready label is put on, and `plan incomplete: 1 item, no Gates line` is logged.
 
-Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding. A `Gates:` line names no gate when it says the none word, read as `trellis issue check` reads it: its reasons in parentheses dropped (`none (no migration)`), then its first sentence (`none. No migration.`), and then one name left, the none word (`none` in `en`; `ninguno`, `ninguna` or `nada` in `es`, a superset of trellis's `ninguno`). A list (`none, deploy`), an empty value, emphasis (`**none**`) and `none(reason)`, with no space, name a gate.
+Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding. A `Gates:` line names no gate when it says the none word, read as `trellis issue check` reads it: its reasons in parentheses dropped (`none (no migration)`), then its first sentence (`none. No migration.`), and then one name left, the none word (`none` in `en`; `ninguno`, `ninguna` or `nada` in `es`, a superset of trellis's `ninguno`). `noGates` narrows or replaces the none words: the one name left must match it; the reading of the reasons and the sentences stays. A list (`none, deploy`), an empty value, emphasis (`**none**`) and `none(reason)`, with no space, name a gate.
 
 `hooks.brake` can skip a run before the thread is read, and is asked again when the read shows another class. `hooks.hold` can hold it after the core's holds, and makes its own writes.
 
@@ -333,7 +335,7 @@ No new migration.
 - `hooks.retryMandate` decides whether the mandate of a refused fire still stands before the core reads the issue against the run label (see [Dropping your own retry pass](#dropping-your-own-retry-pass)).
 - `hooks.onLabelClose` is called when a pull request labelled `closeOn.label` closes a fire, and its text ends the finish alert.
 - `hooks.onNotReady` is called when a run label is skipped for a not-ready label.
-- `amendmentHeading` sets which trusted comments amend a plan.
+- `amendmentHeading` sets which trusted comments amend a plan, and `noGates` which words of a `Gates:` line name no gate.
 - `OUTCOME_DEFERRED` (`deferred`) is the outcome of a retry `deferRefused` holds.
 
 What changes for a 0.2.0 consumer that gives none of the new hooks and options:
