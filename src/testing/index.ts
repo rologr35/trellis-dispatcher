@@ -111,7 +111,8 @@ export class MemoryEventStore implements EventStore {
     const isRetry = (row: EventRow) => row.delivery_id?.startsWith(RETRY_DELIVERY_PREFIX) ?? false;
     return this.rows
       .filter(row => row.kind === 'fire' && row.outcome === OUTCOME_REJECTED && row.routine !== null && row.fire_text !== null
-        && row.created_at >= limit && row.alerted_at === null && row.delivery_id !== null && !isRetry(row)
+        && (row.created_at >= limit || this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_DEFERRED))
+        && row.alerted_at === null && row.delivery_id !== null && !isRetry(row)
         && !this.rows.some(later => later.kind === 'fire' && later.routine === row.routine && sameSubject(row, later) && isLater(later, row)
           && (later.outcome === OUTCOME_FIRED || !isRetry(later)))
         && !this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_PENDING))

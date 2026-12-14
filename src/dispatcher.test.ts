@@ -1170,6 +1170,20 @@ describe('scheduled: retryRejected', () => {
       expect(h.notifier.sent).toHaveLength(1);
     });
 
+    it('gives up a deferred fire once a tick finds it past its window, when its last tick was missed', async () => {
+      let defer = false;
+      const {h, id} = await refused({hooks: {deferRefused: async () => defer}});
+      defer = true;
+      await h.tick();
+      const sent = fires(h.fetch).length;
+      await h.tick(12 * 60);
+      expect(fires(h.fetch)).toHaveLength(sent);
+      expect(h.notifier.sent).toEqual([messages(h.config).retryGivenUp({issue: 7, routine: 'run-m', fireText: '#7'}, 'deferred (12h)')]);
+      expect(h.store.rows.find(row => row.id === id)?.alerted_at).not.toBeNull();
+      await h.tick();
+      expect(h.notifier.sent).toHaveLength(1);
+    });
+
     it('gives up a fire deferred once and then refused, on the last tick of its window, before maxRetries', async () => {
       let defer = false;
       const {h} = await refused({hooks: {deferRefused: async () => defer}});

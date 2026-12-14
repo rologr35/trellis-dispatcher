@@ -256,6 +256,14 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await store.rejectedFires(EARLIER())).toEqual([{id, issue: 7, issueClass: 'M', routine: 'run-m', fireText: '#7', retries: 1, deferred: 0, createdAt, actor: 'alice'}]);
     });
 
+    it('keeps listing a fire with a deferred retry past the cutoff, so its give-up is never skipped', async () => {
+      const id = await refused('d-1');
+      await refused('d-2', {issue: 8});
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:1`, fire({outcome: OUTCOME_DEFERRED}));
+      expect((await store.rejectedFires(LATER())).map(each => [each.id, each.deferred])).toEqual([[id, 1]]);
+    });
+
     it('counts the deferred retries among its retries, and a deferred retry hides nothing', async () => {
       const id = await refused('d-1');
       await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);

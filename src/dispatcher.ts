@@ -761,6 +761,11 @@ async function retryRejected(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promi
     const deferred = fire.deferred ?? 0;
     const attempt = fire.retries - deferred + 1;
     const retried: RetriedFire = {issue: fire.issue, ref: fire.ref, routine: fire.routine, fireText: fire.fireText};
+    // A fire once deferred stays listed past its window, so a missed last tick still gives it up here.
+    if(deferred > 0 && fire.createdAt !== undefined && Date.parse(fire.createdAt) + retryWindowHours * HOUR_MS < now.getTime()) {
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${OUTCOME_DEFERRED} (${retryWindowHours}h)`));
+      return;
+    }
     if(attempt > maxRetries) {
       await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries - deferred}/${maxRetries}`));
       return;
