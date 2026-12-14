@@ -3,7 +3,7 @@ import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
-import {branchIssue, classesOf, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
+import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
@@ -118,6 +118,13 @@ export interface DispatcherHooks {
    * that acts once per delivery claims `HOOK_DELIVERY_PREFIX + delivery.id` instead.
    */
   onPullRequest?(state: PullRequestState, ctx: Ctx, delivery: GithubDelivery): Promise<void>;
+  /**
+   * A `pull_request` `labeled` delivery of `pullRequest.closeOn.label` that closes a fire, with that
+   * fire, after the core claimed `delivery.id` and before it sends the finish alert: a text ends the
+   * alert. Not asked for a delivery that closes nothing, nor for the other closes. A hook that throws
+   * is logged, and the alert goes without its text. It never claims `delivery.id`, which the core holds.
+   */
+  onLabelClose?(fire: UnclosedFire, labeled: LabeledPullRequest, ctx: Ctx, delivery: GithubDelivery): Promise<string | null>;
   /**
    * A run's report, after the core logged it, with the body as sent, but for one key: a `session_url`
    * off the cloud session host is blanked to undefined, and one the run did not send stays absent.
@@ -490,14 +497,15 @@ async function skip(deliveryId: string, event: Omit<DispatchEvent, 'kind'>, ctx:
  * @param detail - What the event says
  * @param deliveryId - The delivery
  * @param ctx - The context
+ * @param extra - What ends the alert, given the fire it closes
  * @returns The answer, or null when no fire is open
  */
-async function closeFire(query: FireQuery, outcome: string, detail: string | undefined, deliveryId: string, ctx: Ctx): Promise<Response | null> {
+async function closeFire(query: FireQuery, outcome: string, detail: string | undefined, deliveryId: string, ctx: Ctx, extra?: (open: UnclosedFire) => Promise<string | null>): Promise<Response | null> {
   const {open} = await ctx.deps.store.fireStatus(query);
   if(!open) return null;
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   const report: FinishReport = {issue: open.issue, ref: open.ref, routine: open.routine, outcome, detail, sessionUrl: open.sessionUrl};
-  const alert = await notify(ctx, ctx.messages.finish(report));
+  const alert = await notify(ctx, ctx.messages.finish(report, await extra?.(open) ?? undefined));
   await record(deliveryId, {kind: 'finish', ...report, detail: withNotifyFailure(detail, alert)}, ctx);
   return new Response(`closed ${open.routine}`);
 }
@@ -559,7 +567,16 @@ async function fromPullRequest(delivery: GithubDelivery, ctx: Ctx, hooks: Dispat
   let response: Response | null = null;
   const labeled = parsePullRequestLabeled(payload);
   if(labeled?.sameRepository && pullRequest.closeOn.label !== undefined && labeled.label === pullRequest.closeOn.label) {
-    response = await closePull(labeled.branch, labeled.pull, deliveryId, ctx);
+    const {onLabelClose} = hooks;
+    const extra = onLabelClose && (async (fire: UnclosedFire) => {
+      try {
+        return await onLabelClose(fire, labeled, ctx, delivery);
+      } catch(err) {
+        console.error(`onLabelClose of pr #${labeled.pull} failed: ${String(err)}`);
+        return null;
+      }
+    });
+    response = await closePull(labeled.branch, labeled.pull, deliveryId, ctx, extra);
   }
   const state = parsePullRequestState(payload);
   if(state?.action === 'opened' && state.sameRepository && pullRequest.closeOn.opened) response = await closePull(state.branch, state.pull, deliveryId, ctx);
@@ -575,12 +592,13 @@ async function fromPullRequest(delivery: GithubDelivery, ctx: Ctx, hooks: Dispat
  * @param pull - The pull request
  * @param deliveryId - The delivery
  * @param ctx - The context
+ * @param extra - What ends the alert, given the fire it closes: the label path's hook
  * @returns The answer, or null when the branch names no issue or no fire is open
  */
-async function closePull(branch: string, pull: number, deliveryId: string, ctx: Ctx): Promise<Response | null> {
+async function closePull(branch: string, pull: number, deliveryId: string, ctx: Ctx, extra?: (open: UnclosedFire) => Promise<string | null>): Promise<Response | null> {
   const issue = branchIssue(branch, ctx.config.pullRequest.issueBranch);
   if(issue === null) return null;
-  return closeFire({routines: executorRoutines(ctx.config), issue}, 'pr', `PR #${pull}`, deliveryId, ctx);
+  return closeFire({routines: executorRoutines(ctx.config), issue}, 'pr', `PR #${pull}`, deliveryId, ctx, extra);
 }
 
 /**

@@ -574,6 +574,48 @@ describe('onPullRequest', () => {
   });
 });
 
+describe('onLabelClose', () => {
+  const READY = {config: {pullRequest: {closeOn: {opened: true, label: 'ready'}}}} as const;
+
+  it('is called with the fire the label closes, and its text ends the finish alert', async () => {
+    const onLabelClose = vi.fn(async () => 'Summary\n- one');
+    const h = await started({...READY, hooks: {onLabelClose}});
+    h.notifier.sent.length = 0;
+    expect((await h.send('pull_request', pull({action: 'labeled', label: 'ready'}), 'pr-l')).status).toBe(200);
+    expect(onLabelClose).toHaveBeenCalledTimes(1);
+    expect(onLabelClose).toHaveBeenCalledWith(
+      expect.objectContaining({issue: 7, routine: 'run-m', sessionUrl: SESSION}),
+      expect.objectContaining({label: 'ready', pull: 20, branch: '7-thing'}),
+      expect.anything(),
+      {event: 'pull_request', id: 'pr-l', payload: pull({action: 'labeled', label: 'ready'})}
+    );
+    const report = {issue: 7, routine: 'run-m', outcome: 'pr', detail: 'PR #20', sessionUrl: SESSION};
+    expect(h.notifier.sent).toEqual([messages(h.config).finish(report, 'Summary\n- one')]);
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', delivery_id: 'pr-l', outcome: 'pr'});
+  });
+
+  it('is not called on a redelivery, another label or a close by opened', async () => {
+    const onLabelClose = vi.fn(async () => 'more');
+    const h = await started({...READY, hooks: {onLabelClose}});
+    await h.send('pull_request', pull({action: 'labeled', label: 'bug'}));
+    await h.send('pull_request', pull({action: 'opened'}));
+    expect(lastRow(h.store)?.kind).toBe('finish');
+    await h.send('pull_request', pull({action: 'labeled', label: 'ready'}));
+    expect(onLabelClose).not.toHaveBeenCalled();
+  });
+
+  it('closes the fire with the alert of the core when the hook throws', async () => {
+    const h = await started({...READY, hooks: {onLabelClose: async () => {
+      throw new Error('boom');
+    }}});
+    h.notifier.sent.length = 0;
+    expect((await h.send('pull_request', pull({action: 'labeled', label: 'ready'}))).status).toBe(200);
+    expect(h.notifier.sent).toEqual([messages(h.config).finish({issue: 7, routine: 'run-m', outcome: 'pr', detail: 'PR #20', sessionUrl: SESSION})]);
+    expect(lastRow(h.store)).toMatchObject({kind: 'finish', outcome: 'pr'});
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('onLabelClose'));
+  });
+});
+
 describe('POST /runs/finish', () => {
   const report = {issue: 7, routine: 'run-m', outcome: 'pr', detail: 'PR #20', session_url: SESSION, weight: 3};
 

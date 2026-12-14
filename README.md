@@ -191,6 +191,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `retryMandate` | A refused fire the retry pass is about to send: undefined leaves it to the core's reading against the run label, null fires it with no read, a reason withdraws it. |
 | `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
 | `onPullRequest` | A pull request delivery `parsePullRequestState` reads, after the core, with its state and the delivery. |
+| `onLabelClose` | A pull request labelled `closeOn.label` that closes a fire, with that fire, before the finish alert: a text ends the alert. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
@@ -202,12 +203,13 @@ A Worker that handles GitHub events of its own hands them to `createDispatcher` 
 
 - `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. For example: another label than the run label, an issue opened, edited or closed, the run label taken off with no fire to close and no wait to withdraw, a comment created that is no stop mark, a comment edited or deleted, a stop mark by an author whose association `trustedAssociations` does not name, and a stop mark with no fire to close and no wait to withdraw. Read the payload, not the list, to know what it is. Its response is the answer, and null answers 204. It is called after the core. A delivery the core claims while handling it, or finds claimed then, never reaches it; one whose id the core claimed on an earlier delivery can, so your own claim decides (below).
 - `onPullRequest(state, ctx, delivery)`: a pull request delivery that wrote or ended one (`opened`, `reopened`, `edited`, `closed`), the ones `parsePullRequestState` reads, redeliveries included, after the core. No hook sees the other `pull_request` actions.
+- `onLabelClose(fire, labeled, ctx, delivery)`: a `pull_request` `labeled` delivery of `pullRequest.closeOn.label` that closes a fire, called with the fire it closes (its issue, routine and session) after the core claimed the delivery and before it sends the finish alert. A text it answers ends that alert, for example sections of the pull request body, which `delivery.payload` carries; it can write to GitHub itself, for example the session line as a comment on the pull request. It is not called when the core closes nothing (another label, a fork's branch, no open fire, a redelivery) nor for the other closes. One that throws is logged, and the alert goes without its text.
 - `otherEvent(event, payload, ctx)`: an event the core does not read.
 
 The claim keeps one delivery from being decided twice, by the core or by your hook:
 
 - In `issueEvent`, claim `delivery.id` with `ctx.deps.store.claim` before you write, act only when it answers true, and write your row with `ctx.deps.store.complete`. The core can own the id from an earlier delivery of the same event, such as a stop mark redelivered once its fire closed, and then your claim answers false.
-- In `onPullRequest`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
+- In `onPullRequest` and `onLabelClose`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
 
 A row your hook writes is a row of the log, and the core's passes read it by its fields, not by who wrote it. A `skip` with an `issue` ends a wait for a dependency, as any later row of that issue does. A `fire` that is `rejected` is retried. Complete every claim you take: a claim left pending is expired by the first tick past `timings.pendingAfterMinutes` (never less than `MIN_PENDING_AGE_MINUTES`), as if its Worker had died, and is never taken again.
 

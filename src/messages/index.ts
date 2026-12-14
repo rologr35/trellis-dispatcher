@@ -88,8 +88,8 @@ export type MessageConfig = Pick<DispatcherConfig, 'locale' | 'timeZone' | 'repo
 
 /** Every message of the core, in one locale. */
 export interface Messages {
-  /** A run that ended, by its own report or by what GitHub says. */
-  finish(report: FinishReport): string;
+  /** A run that ended, by its own report or by what GitHub says, ended by what a hook adds, if any. */
+  finish(report: FinishReport, extra?: string): string;
   /** A fire that never reported its end. */
   unclosed(fire: UnclosedFire, hours: number): string;
   /** A fire its routine refused, which the retry pass sends again. */
@@ -163,7 +163,7 @@ export function messages(config: MessageConfig): Messages {
   const name = (subject: Subject) => (subject.issue === undefined ? subject.ref ?? words.noReference : `#${subject.issue}`);
   const link = (issue: number | undefined) => (issue === undefined ? undefined : `https://github.com/${config.repository.owner}/${config.repository.name}/issues/${issue}`);
   return {
-    finish: report => lines(`${name(report)} ${report.routine}: ${words.outcomes[report.outcome] ?? report.outcome}`, report.detail, link(report.issue), report.sessionUrl),
+    finish: (report, extra) => lines(`${name(report)} ${report.routine}: ${words.outcomes[report.outcome] ?? report.outcome}`, report.detail, link(report.issue), report.sessionUrl, extra),
     unclosed: (fire, hours) => lines(`${name(fire)} ${fire.routine}: ${words.unclosed(hours, fire.createdAt.slice(0, 16))}`, link(fire.issue), fire.sessionUrl),
     rejected: (subject, routine, detail, retry) => lines(`${name(subject)} ${routine}: ${words.rejected(detail)}`, words.retryPolicy(retry.minutes, retry.max), link(subject.issue)),
     retryAccepted: (fire, attempt, sessionUrl) => lines(`${name(fire)} ${fire.routine}: ${words.retryAccepted(attempt)}`, link(fire.issue), sessionUrl),
