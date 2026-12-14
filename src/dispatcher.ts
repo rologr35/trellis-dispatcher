@@ -757,7 +757,9 @@ async function sweepUnclosed(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promi
 async function retryRejected(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<void> {
   const {store} = ctx.deps;
   const {maxRetries, retryWindowHours, cronMinutes, unclosedAfterHours} = ctx.config.timings;
-  await eachIsolated('retryRejected', await store.rejectedFires(before(now, retryWindowHours * HOUR_MS)), async fire => {
+  // A fire once deferred is listed for a second window, so a tick that finds it past the first gives it up.
+  const listed = await store.rejectedFires(before(now, retryWindowHours * HOUR_MS), before(now, 2 * retryWindowHours * HOUR_MS));
+  await eachIsolated('retryRejected', listed, async fire => {
     const deferred = fire.deferred ?? 0;
     const attempt = fire.retries - deferred + 1;
     const retried: RetriedFire = {issue: fire.issue, ref: fire.ref, routine: fire.routine, fireText: fire.fireText};

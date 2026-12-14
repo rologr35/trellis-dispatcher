@@ -106,12 +106,13 @@ export class MemoryEventStore implements EventStore {
     return open ? {open: unclosedOf(open), closed: false} : {closed: fires.length > 0};
   }
 
-  async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
+  async rejectedFires(cutoff: Date, deferredCutoff?: Date): Promise<RejectedFire[]> {
     const limit = cutoff.toISOString();
+    const deferredLimit = (deferredCutoff ?? cutoff).toISOString();
     const isRetry = (row: EventRow) => row.delivery_id?.startsWith(RETRY_DELIVERY_PREFIX) ?? false;
     return this.rows
       .filter(row => row.kind === 'fire' && row.outcome === OUTCOME_REJECTED && row.routine !== null && row.fire_text !== null
-        && (row.created_at >= limit || this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_DEFERRED))
+        && row.created_at >= deferredLimit && (row.created_at >= limit || this.#attempts(RETRY_DELIVERY_PREFIX, row).some(attempt => attempt.outcome === OUTCOME_DEFERRED))
         && row.alerted_at === null && row.delivery_id !== null && !isRetry(row)
         && !this.rows.some(later => later.kind === 'fire' && later.routine === row.routine && sameSubject(row, later) && isLater(later, row)
           && (later.outcome === OUTCOME_FIRED || !isRetry(later)))

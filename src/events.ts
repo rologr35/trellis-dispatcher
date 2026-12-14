@@ -216,13 +216,15 @@ export interface EventStore {
   fireStatus(query: FireQuery): Promise<FireStatus>;
   /**
    * The refused fires since `cutoff` that the retry pass may send again, oldest first, and those
-   * before it with a deferred retry, which the pass gives up: a deferral spends no attempt, so only
-   * the window ends them. A later fire of the same routine and subject hides one, unless that fire
-   * is a retry still refused; a retry of it still pending hides it too, so two sweeps never retry it at once.
+   * before it, back to `deferredCutoff`, with a deferred retry, which the pass gives up: a deferral
+   * spends no attempt, so only the window ends them. A later fire of the same routine and subject
+   * hides one, unless that fire is a retry still refused; a retry of it still pending hides it too,
+   * so two sweeps never retry it at once.
    * @param cutoff - The earliest moment a fire may have been refused
+   * @param deferredCutoff - The earliest moment a fire with a deferred retry may have been refused; `cutoff` when absent
    * @returns The fires, each with its count of retries
    */
-  rejectedFires(cutoff: Date): Promise<RejectedFire[]>;
+  rejectedFires(cutoff: Date, deferredCutoff?: Date): Promise<RejectedFire[]>;
   /**
    * Marks a refused fire, or a failed close, as retried. Any other row is left as it is.
    * @param id - The row
@@ -506,19 +508,19 @@ export class D1EventStore implements EventStore {
     return open ? {open: unclosedOf(open), closed: false} : {closed: results.length > 0};
   }
 
-  async rejectedFires(cutoff: Date): Promise<RejectedFire[]> {
+  async rejectedFires(cutoff: Date, deferredCutoff?: Date): Promise<RejectedFire[]> {
     const {results} = await this.#db.prepare(`SELECT r.*,
         (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')}) AS retries,
         (SELECT count(*) FROM events t WHERE ${ATTEMPTS_OF('t')} AND t.outcome = '${OUTCOME_DEFERRED}') AS deferred
       FROM events r
       WHERE r.kind = 'fire' AND r.outcome = '${OUTCOME_REJECTED}' AND r.routine IS NOT NULL AND r.fire_text IS NOT NULL
-        AND (r.created_at >= ?2 OR EXISTS (SELECT 1 FROM events d WHERE ${ATTEMPTS_OF('d')} AND d.outcome = '${OUTCOME_DEFERRED}'))
+        AND r.created_at >= ?3 AND (r.created_at >= ?2 OR EXISTS (SELECT 1 FROM events d WHERE ${ATTEMPTS_OF('d')} AND d.outcome = '${OUTCOME_DEFERRED}'))
         AND r.alerted_at IS NULL
         AND r.delivery_id IS NOT NULL AND substr(r.delivery_id, 1, length(?1)) <> ?1
         AND NOT EXISTS (SELECT 1 FROM events p WHERE ${ATTEMPTS_OF('p')} AND p.outcome = '${OUTCOME_PENDING}')
         AND NOT EXISTS (SELECT 1 FROM events l WHERE l.kind = 'fire' AND l.routine = r.routine AND ${SAME_SUBJECT} AND ${laterThanSql('l', 'r')}
           AND (l.outcome = '${OUTCOME_FIRED}' OR l.delivery_id IS NULL OR substr(l.delivery_id, 1, length(?1)) <> ?1))
-      ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString()).all<EventRow & {retries: number; deferred: number;}>();
+      ORDER BY r.created_at, r.id`).bind(RETRY_DELIVERY_PREFIX, cutoff.toISOString(), (deferredCutoff ?? cutoff).toISOString()).all<EventRow & {retries: number; deferred: number;}>();
     return results.map(row => rejectedOf(row, row.retries, row.deferred));
   }
 
