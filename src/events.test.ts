@@ -1,7 +1,7 @@
 import {applyD1Migrations} from 'cloudflare:test';
 import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
-import {CLOSE_DELIVERY_PREFIX, D1EventStore, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {byEventOrder, CLOSE_DELIVERY_PREFIX, D1EventStore, eventOrderOf, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, laterThanSql, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
@@ -443,5 +443,36 @@ describe.each(STORES)('%s', (_name, open) => {
       expect(await store.releaseTookLabel(1)).toBe(false);
       expect(await store.releaseTookLabel(9)).toBe(false);
     });
+  });
+});
+
+describe('the ordering of events', () => {
+  beforeEach(async () => {
+    await env.DB.exec('DELETE FROM events');
+  });
+
+  it('is the same in SQL and in TypeScript: by moment, then by id within the same moment', async () => {
+    const at = '2026-12-08T10:00:00.000Z';
+    for(const created of [at, at, '2026-12-08T09:59:59.999Z', '2026-12-08T10:00:00.001Z']) {
+      await env.DB.prepare("INSERT INTO events (kind, outcome, created_at) VALUES ('skip', 'x', ?)").bind(created).run();
+    }
+    const rows = (await env.DB.prepare('SELECT * FROM events').all<EventRow>()).results;
+    const {results} = await env.DB.prepare(`SELECT l.id AS later, r.id AS earlier FROM events l, events r WHERE ${laterThanSql('l', 'r')}`).all<{later: number; earlier: number;}>();
+    const inSql = results.map(pair => `${pair.later}>${pair.earlier}`).sort();
+    const inTs = rows.flatMap(l => rows.filter(r => byEventOrder(eventOrderOf(l), eventOrderOf(r)) > 0).map(r => `${l.id}>${r.id}`)).sort();
+    expect(inSql).toHaveLength(6);
+    expect(inTs).toEqual(inSql);
+    const [first, second] = rows;
+    expect(byEventOrder(eventOrderOf(second), eventOrderOf(first))).toBeGreaterThan(0);
+    expect(byEventOrder(eventOrderOf(first), eventOrderOf(first))).toBe(0);
+  });
+
+  it('reads a row as its id and moment', () => {
+    expect(eventOrderOf({id: 4, created_at: '2026-12-08T10:00:00.000Z'} as EventRow)).toEqual({id: 4, createdAt: '2026-12-08T10:00:00.000Z'});
+  });
+
+  it('refuses an alias that is not an SQL identifier', () => {
+    expect(() => laterThanSql('l; DROP TABLE events', 'r')).toThrow(/not an SQL identifier/);
+    expect(() => laterThanSql('l', '')).toThrow(/not an SQL identifier/);
   });
 });
