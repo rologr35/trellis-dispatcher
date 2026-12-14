@@ -9,7 +9,7 @@ The core never merges. See [What the core never does](#what-the-core-never-does)
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.2.0
+npm install github:rologr35/trellis-dispatcher#v0.3.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -187,6 +187,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `issueEvent` | An `issues` or `issue_comment` delivery the core did not claim. See [Your own GitHub events](#your-own-github-events). |
 | `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
+| `onNotReady` | A run label skipped because the issue carries a `labels.notReady` label, after its skip is logged, with that label. The core sends no alert of its own. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
 | `onFireRefused` | A refused fire, first or retried: a detail takes it over, logged as `retried`. |
 | `deferRefused` | Whether a refused fire waits for the retry pass without an alert; a deferred retry spends no attempt. |
@@ -201,7 +202,7 @@ The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It
 
 ## Your own GitHub events
 
-A Worker that handles GitHub events of its own hands them to `createDispatcher` through three hooks. Each receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`) read the shapes the core reads.
+A Worker that handles GitHub events of its own hands them to `createDispatcher` through four hooks. Each but `otherEvent` receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`, `parsePullRequestLabeled`) read the shapes the core reads.
 
 - `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. For example: another label than the run label, an issue opened, edited or closed, the run label taken off with no fire to close and no wait to withdraw, a comment created that is no stop mark, a comment edited or deleted, a stop mark by an author whose association `trustedAssociations` does not name, and a stop mark with no fire to close and no wait to withdraw. Read the payload, not the list, to know what it is. Its response is the answer, and null answers 204. It is called after the core. A delivery the core claims while handling it, or finds claimed then, never reaches it; one whose id the core claimed on an earlier delivery can, so your own claim decides (below).
 - `onPullRequest(state, ctx, delivery)`: a pull request delivery that wrote or ended one (`opened`, `reopened`, `edited`, `closed`), the ones `parsePullRequestState` reads, redeliveries included, after the core. No hook sees the other `pull_request` actions.
@@ -324,6 +325,23 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.3.0
+
+No new migration.
+
+- `hooks.retryMandate` decides whether the mandate of a refused fire still stands before the core reads the issue against the run label (see [Dropping your own retry pass](#dropping-your-own-retry-pass)).
+- `hooks.onLabelClose` is called when a pull request labelled `closeOn.label` closes a fire, and its text ends the finish alert.
+- `hooks.onNotReady` is called when a run label is skipped for a not-ready label.
+- `amendmentHeading` sets which trusted comments amend a plan.
+- `OUTCOME_DEFERRED` (`deferred`) is the outcome of a retry `deferRefused` holds.
+
+What changes for a 0.2.0 consumer that gives none of the new hooks and options:
+
+- A retry is withdrawn while the same routine has a fire open on the same issue or ref, started within `timings.unclosedAfterHours`, where 0.2.0 fired it again.
+- A consumer that gives `onFireRefused` or `deferRefused` has them asked on a retry too: a detail ends the retry as `retried`, and a deferred retry spends no attempt.
+- A plan whose `Gates:` line gives a reason or a sentence after the none word (`none (no migration)`, `none. No migration.`) fires where 0.2.0 held it, as `trellis issue check` reads it.
+- An `EventStore` of its own still compiles. To get the deferral bound it answers `deferred` and `createdAt` in `rejectedFires`, and to get the age bound of the open-fire check it reads `startedSince` in `fireStatus`.
 
 ### 0.2.0
 
