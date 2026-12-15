@@ -62,9 +62,16 @@ describe('pullVerdict', () => {
     ['a draft', {draft: true}, 'draft'],
     ['another base', {base: 'develop'}, 'base develop'],
     ['a fork', {sameRepository: false}, 'branch of a fork'],
-    ['a branch that names no issue', {branch: 'feature/x'}, 'branch names no issue']
+    ['a branch that names no issue', {branch: 'feature/x'}, 'branch names no issue'],
+    ['a pull request for a person', {labels: ['human']}, 'pr carries human'],
+    ['a pull request not ready', {labels: ['not-ready']}, 'pr carries not-ready'],
+    ['a body that closes another issue', {body: 'Closes #7\nCloses #9'}, 'closes #9']
   ])('refuses %s', (_name, fields, reason) => {
     expect(pullVerdict({...candidate().pull, ...fields}, CONFIG)).toEqual({eligible: false, reason});
+  });
+
+  it('accepts a body that closes only its own issue', () => {
+    expect(pullVerdict({...candidate().pull, body: 'Closes #7'}, CONFIG)).toEqual({eligible: true, issue: 7});
   });
 
   it('refuses every pull request of a configuration with no merge', () => {
@@ -91,6 +98,8 @@ describe('mergeVerdict', () => {
     ['an issue with two classes', {thread: thread({labels: ['S', 'M']})}, 'issue #7 has not one class'],
     ['a class it does not merge', {thread: thread({labels: ['L']})}, 'class L not merged'],
     ['an issue for a person', {thread: thread({labels: ['S', 'human']})}, 'issue #7 carries human'],
+    ['an issue not ready', {thread: thread({labels: ['S', 'not-ready']})}, 'issue #7 carries not-ready'],
+    ['an issue a trusted stop mark stopped', {thread: thread({}, [{body: '<!-- trellis:stopped -->\nenough', author: 'alice', authorAssociation: 'MEMBER', createdAt: ''}])}, 'issue #7 stopped'],
     ['a plan with a gate', {thread: thread({body: 'Plan.\n\nGates: deploy'})}, 'gate: deploy'],
     ['a gate an amendment adds', {thread: thread({}, [{body: '## Amendment (2026-12-01)\n\nGates: migration', author: 'alice', authorAssociation: 'MEMBER', createdAt: ''}])}, 'gate: migration'],
     ['a plan with no Gates line', {thread: thread({body: 'Plan.'})}, 'no trusted Gates line'],
@@ -101,6 +110,10 @@ describe('mergeVerdict', () => {
     ['checks missing', {checks: 'missing'}, 'checks missing']
   ])('refuses %s', (_name, fields, reason) => {
     expect(mergeVerdict(candidate(fields), CONFIG)).toEqual({eligible: false, reason});
+  });
+
+  it('ignores a stop mark nobody trusted wrote', () => {
+    expect(mergeVerdict(candidate({thread: thread({}, [{body: '<!-- trellis:stopped -->', author: 'outsider', authorAssociation: 'NONE', createdAt: ''}])}), CONFIG).eligible).toBe(true);
   });
 
   it('refuses a thread of another issue than the branch names', () => {

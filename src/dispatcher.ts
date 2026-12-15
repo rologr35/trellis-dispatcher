@@ -1,11 +1,11 @@
-import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
+import {type DispatcherConfig, isRoutineName, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubPullRequest, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
-import {checksState, MERGE_CANDIDATES, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
+import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
@@ -572,9 +572,8 @@ async function closeFire(query: FireQuery, outcome: string, detail: string | und
 async function fromComment(payload: unknown, deliveryId: string, ctx: Ctx): Promise<Response | null> {
   const comment = parseIssueComment(payload);
   if(!comment || !isTrusted(ctx.config, comment.author.association)) return null;
-  const [first, ...rest] = comment.body.split('\n');
-  if(!ctx.config.marks.stop.includes(first.trim())) return null;
-  const detail = firstLines(rest) || undefined;
+  if(!isStopMark(ctx.config, comment.body)) return null;
+  const detail = firstLines(comment.body.split('\n').slice(1)) || undefined;
   return await closeFire({routines: executorRoutines(ctx.config), issue: comment.issue}, 'stopped', detail, deliveryId, ctx)
     ?? await withdrawWait(comment.issue, comment.sender, detail, deliveryId, ctx);
 }
@@ -1032,12 +1031,17 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
     await refused(listed, 'listing the pull requests');
     return;
   }
+  let heldIssues: Promise<number[]> | undefined;
+  const held = () => heldIssues ??= deps.store.heldForDependency();
   let read = 0;
+  let lookups = 0;
   for(const pull of listed.data ?? []) {
-    if(read >= MERGE_CANDIDATES) return;
+    if(read >= MERGE_CANDIDATES || lookups >= MERGE_LOOKUPS) return;
     const listedVerdict = pullVerdict(pull, config);
+    if(!listedVerdict.eligible) continue;
     const deliveryId = `${MERGE_DELIVERY_PREFIX}${pull.number}:${pull.headSha}`;
-    if(!listedVerdict.eligible || await deps.store.outcomeOf(deliveryId) !== undefined) continue;
+    lookups++;
+    if(await deps.store.outcomeOf(deliveryId) !== undefined) continue;
     read++;
     const runs = await pulls.checkRuns(pull.headSha);
     if(!runs.ok) {
@@ -1053,10 +1057,27 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
       continue;
     }
     const candidate: MergeCandidate = {pull, thread: thread.thread, checks};
-    if(!mergeVerdict(candidate, config).eligible) continue;
-    if((await hooks.mergeVeto?.(candidate, ctx) ?? null) !== null || !await deps.store.claim(deliveryId)) continue;
+    if(!mergeVerdict(candidate, config).eligible || (await held()).includes(listedVerdict.issue)) continue;
+    if(await vetoed(candidate, ctx, hooks) || !await deps.store.claim(deliveryId)) continue;
     await attemptMerge(candidate, listedVerdict.issue, deliveryId, ctx, hooks.merge);
     return;
+  }
+}
+
+/**
+ * Whether `hooks.mergeVeto` leaves a pull request to a person. A veto that throws is logged and
+ * counts as a veto, so one pull request it cannot judge holds none behind it.
+ * @param candidate - The pull request, its thread and its checks
+ * @param ctx - The context
+ * @param hooks - The hooks
+ * @returns Whether it is vetoed
+ */
+async function vetoed(candidate: MergeCandidate, ctx: Ctx, hooks: DispatcherHooks): Promise<boolean> {
+  try {
+    return (await hooks.mergeVeto?.(candidate, ctx) ?? null) !== null;
+  } catch(err) {
+    console.error(`mergeReady: mergeVeto of pr #${candidate.pull.number} threw: ${String(err)}`);
+    return true;
   }
 }
 

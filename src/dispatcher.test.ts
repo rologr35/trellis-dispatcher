@@ -3,7 +3,7 @@ import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_S
 import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_FAILED, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
 import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
-import {MERGE_CANDIDATES, type MergeCandidate} from './merge';
+import {MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate} from './merge';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
 import {MINUTE_MS} from './time';
@@ -1869,8 +1869,41 @@ describe('scheduled: mergeReady', () => {
     expect(h.store.rows).toEqual([]);
   });
 
+  it('passes over a pull request whose veto throws, logs it, and merges the next', async () => {
+    const mergeVeto = vi.fn(async (candidate: MergeCandidate) => {
+      if(candidate.pull.number === 20) throw new Error('veto down');
+      return null;
+    });
+    const h = merging({hooks: {mergeVeto}, github: {
+      issues: {7: ISSUE_S, 8: ISSUE_S},
+      pullRequests: [READY, {...READY, number: 21, branch: '8-other', headSha: 'def'}],
+      checkRuns: {abc: GREEN, def: GREEN}
+    }});
+    await h.tick();
+    expect(h.merge.mock.calls.map(([candidate]) => (candidate as MergeCandidate).pull.number)).toEqual([21]);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('mergeVeto of pr #20 threw: Error: veto down'));
+  });
+
+  it('merges nothing for an issue held for a dependency', async () => {
+    const h = merging({github: {issues: {7: {...ISSUE_S, body: `Depends on: #3\n\n${PLAN}`}, 3: {title: 'dependency'}}}});
+    await h.store.append({kind: 'skip', issue: 7, outcome: `${HOLD_WAITING}#3`});
+    await h.tick();
+    expect(h.merge).not.toHaveBeenCalled();
+  });
+
+  it('looks up at most MERGE_LOOKUPS heads in the log a tick', async () => {
+    const pullRequests = Array.from({length: MERGE_LOOKUPS + 10}, (_, at) => ({...READY, number: 30 + at, branch: `${40 + at}-x`, headSha: `s${at}`}));
+    const h = merging({github: {pullRequests}});
+    const lookups = vi.spyOn(h.store, 'outcomeOf').mockResolvedValue({outcome: OUTCOME_MERGE_FAILED, createdAt: ''});
+    await h.tick();
+    expect(lookups.mock.calls.filter(([id]) => id.startsWith('merge:'))).toHaveLength(MERGE_LOOKUPS);
+  });
+
   it.each<[string, FakeGithubData]>([
     ['a draft', {pullRequests: [{...READY, draft: true}]}],
+    ['a pull request labelled for a person', {pullRequests: [{...READY, labels: ['human']}]}],
+    ['a body that closes another issue', {pullRequests: [{...READY, body: 'Closes #9'}]}],
+    ['an issue stopped', {comments: {7: [{body: TRELLIS_STOP_MARK, author: 'alice', authorAssociation: 'MEMBER', createdAt: ''}]}}],
     ['a branch of a fork', {pullRequests: [{...READY, sameRepository: false}]}],
     ['another base', {pullRequests: [{...READY, base: 'develop'}]}],
     ['red checks', {checkRuns: {abc: {total: 1, runs: [{name: 'test', status: 'completed', conclusion: 'failure'}]}}}],

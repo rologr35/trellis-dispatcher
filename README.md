@@ -281,12 +281,12 @@ The keys of `merge`:
 
 On each tick, the pass `mergeReady` lists the open pull requests into `base`, oldest first, one page of a hundred. It reads at most `MERGE_CANDIDATES` (5) of them, and passes over a head it already tried before any read. A pull request is merged when, in this order:
 
-1. it is not a draft, and its branch is of the repository and names an issue (`pullRequest.issueBranch`);
+1. it is not a draft, carries neither `labels.human` nor a `labels.notReady` label, and its branch is of the repository and names an issue (`pullRequest.issueBranch`); its body declares it closes no other issue;
 2. every check run of its head completed with `success`, `neutral` or `skipped`, and each name of `checks` is among them as `success`;
-3. its issue is an open, unassigned issue with exactly one class, a class of `classes`, and no `labels.human`;
+3. its issue is an open, unassigned issue with exactly one class, a class of `classes`, neither `labels.human` nor a `labels.notReady` label, no trusted stop mark among its comments, and no wait for a dependency;
 4. the plan has a trusted `Gates:` line, and every such line of the plan and its amendments names no gate, as [Holds](#holds) reads them;
 5. its body matches the mark of its class, if the class has one;
-6. `hooks.mergeVeto`, if given, answers null. A reason leaves it to a person with no row, and the next tick reads it again.
+6. `hooks.mergeVeto`, if given, answers null. A reason leaves it to a person with no row, and the next tick reads it again. A veto that throws is logged and counts as a veto.
 
 The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge`, and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is alerted and logged as a `skip` with ref `pr#<pull>`: `auto-merged`, or `merge failed` with the reason. A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
 
@@ -294,8 +294,10 @@ Each head is tried once. A refusal, a 5xx included, is alerted and not tried aga
 
 Its limits:
 
-- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them.
-- A project whose CI reports only commit statuses, not check runs, merges nothing: its checks read as `missing`.
+- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick.
+- A stop mark leaves the issue's pull requests to a person for good, a later run's included.
+- Only check runs are read. A project whose CI reports only commit statuses merges nothing: its checks read as `missing`. A commit status the base requires is enforced by GitHub's branch protection when `hooks.merge` merges, not by the core.
+- A required check counts by its name, whatever app created it, and the mark of a class is matched against the body the run wrote. A project that wants a check bound to its app, or a mark a person or a reviewer wrote, says so in `hooks.mergeVeto`.
 - A token without checks read is refused, and alerted once a day as any refused token.
 
 ## Dropping your own retry pass

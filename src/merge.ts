@@ -1,6 +1,6 @@
-import type {DispatcherConfig} from './config';
+import {type DispatcherConfig, isStopMark, isTrusted} from './config';
 import type {CheckRuns, GithubPullRequest} from './github/api';
-import {branchIssue, classesOf} from './github/webhook';
+import {branchIssue, classesOf, closesIssues} from './github/webhook';
 import {type IssueThread, namedGates} from './holds';
 
 /**
@@ -12,6 +12,12 @@ import {type IssueThread, namedGates} from './holds';
 
 /** How many pull requests one tick reads whole at most, oldest first: three subrequests each. */
 export const MERGE_CANDIDATES = 5;
+
+/**
+ * How many heads one tick looks up in the log at most, oldest first: a head already tried is passed
+ * over without a read of GitHub, but not without a query of the store.
+ */
+export const MERGE_LOOKUPS = 20;
 
 /** The check runs of a head, as the merge reads them. */
 export type ChecksState = 'success' | 'failure' | 'pending' | 'missing';
@@ -67,8 +73,12 @@ export function pullVerdict(pull: GithubPullRequest, config: DispatcherConfig): 
   if(pull.draft) return refuse('draft');
   if(pull.base !== merge.base) return refuse(`base ${pull.base}`);
   if(!pull.sameRepository) return refuse('branch of a fork');
+  const held = heldBy(pull.labels, config);
+  if(held !== undefined) return refuse(`pr carries ${held}`);
   const issue = branchIssue(pull.branch, config.pullRequest.issueBranch);
-  return issue === null ? refuse('branch names no issue') : {eligible: true, issue};
+  if(issue === null) return refuse('branch names no issue');
+  const others = closesIssues(pull.body, config.repository).filter(each => each !== issue);
+  return others.length > 0 ? refuse(`closes ${others.map(each => `#${each}`).join(', ')}`) : {eligible: true, issue};
 }
 
 /**
@@ -94,7 +104,9 @@ export function mergeVerdict(candidate: MergeCandidate, config: DispatcherConfig
   const [issueClass] = classes;
   const marks = config.merge?.classes ?? {};
   if(!Object.hasOwn(marks, issueClass)) return refuse(`class ${issueClass} not merged`);
-  if(issue.labels.includes(config.labels.human)) return refuse(`${name} carries ${config.labels.human}`);
+  const held = heldBy(issue.labels, config);
+  if(held !== undefined) return refuse(`${name} carries ${held}`);
+  if(candidate.thread.comments.some(each => isTrusted(config, each.authorAssociation) && isStopMark(config, each.body))) return refuse(`${name} stopped`);
   const gates = namedGates(candidate.thread, config);
   if(gates === null) return refuse('no trusted Gates line');
   if(gates.length > 0) return refuse(`gate: ${gates.join('; ')}`);
@@ -102,6 +114,17 @@ export function mergeVerdict(candidate: MergeCandidate, config: DispatcherConfig
   if(mark && !mark.test(candidate.pull.body)) return refuse(`no mark of class ${issueClass}`);
   if(candidate.checks !== 'success') return refuse(`checks ${candidate.checks}`);
   return {eligible: true, issueClass};
+}
+
+/**
+ * The first label that leaves a pull request or its issue to a person: `labels.human`, or one of
+ * `labels.notReady`.
+ * @param labels - The labels
+ * @param config - The labels of the configuration
+ * @returns The label, or undefined
+ */
+function heldBy(labels: readonly string[], config: DispatcherConfig): string | undefined {
+  return labels.find(each => each === config.labels.human || config.labels.notReady.includes(each));
 }
 
 /**

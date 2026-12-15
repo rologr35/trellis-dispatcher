@@ -354,6 +354,17 @@ export function isTrusted(config: Pick<DispatcherConfig, 'trustedAssociations'>,
   return association !== undefined && config.trustedAssociations.includes(association);
 }
 
+/**
+ * Whether a comment is a stop mark: its first line, trimmed, is one of `marks.stop`. Who wrote it
+ * is `isTrusted`'s to say.
+ * @param config - The configuration
+ * @param body - The comment's body
+ * @returns Whether it stops a run
+ */
+export function isStopMark(config: Pick<DispatcherConfig, 'marks'>, body: string): boolean {
+  return config.marks.stop.includes(body.split('\n', 1)[0].trim());
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
