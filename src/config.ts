@@ -68,14 +68,14 @@ export interface DispatcherConfig {
    */
   noGates?: RegExp;
   /**
-   * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
-   * every retry, and one tick for its give-up alert, must fit in the window.
-   */
-  /**
    * The merge of a ready pull request, which the core decides and `hooks.merge` makes; absent, the
    * core merges nothing and asks neither merge hook.
    */
   merge?: MergeConfig;
+  /**
+   * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
+   * every retry, and one tick for its give-up alert, must fit in the window.
+   */
   timings: {
     unclosedAfterHours: number;
     cronMinutes: number;

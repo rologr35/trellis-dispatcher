@@ -2,7 +2,7 @@ import {type DispatcherConfig, isRoutineName, isStopMark, isTrusted, NAME_LENGTH
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
-import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubPullRequest, GithubPulls, type GithubResult, type PullsClient} from './github/api';
+import {failureOf, GithubApi, type GithubClient, type GithubIssue, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
@@ -667,7 +667,7 @@ async function closeDeclared(merged: MergedChild, deliveryId: string, ctx: Ctx):
     return null;
   }
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
-  const ref = `${PULL_REF_PREFIX}${merged.pull}`;
+  const ref = pullRef(merged.pull);
   const closed: number[] = [];
   const failed: string[] = [];
   for(const issue of merged.closes) {
@@ -893,7 +893,7 @@ async function retryDeclaredCloses(ctx: Ctx, now: Date): Promise<void> {
     }
     const deliveryId = `${CLOSE_DELIVERY_PREFIX}${failed.id}:${attempt}`;
     if(!await store.claim(deliveryId)) return;
-    const row = {issue, ref: `${PULL_REF_PREFIX}${pull}`};
+    const row = {issue, ref: pullRef(pull)};
     const closed = await closeIfOpen(github, issue, read);
     if(closed.ok) {
       await store.markRetried(failed.id);
@@ -1061,8 +1061,9 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
       console.error(`mergeReady: reading #${listedVerdict.issue} of pr #${pull.number} failed: ${thread.reason}`);
       continue;
     }
-    const candidate: MergeCandidate = {pull, thread: thread.thread, checks};
-    if(!mergeVerdict(candidate, config).eligible || (await held()).includes(listedVerdict.issue)) continue;
+    const verdict = mergeVerdict({pull, thread: thread.thread, checks}, config);
+    if(!verdict.eligible || (await held()).includes(listedVerdict.issue)) continue;
+    const candidate: MergeCandidate = {pull, thread: thread.thread, checks, issueClass: verdict.issueClass};
     if(await vetoed(candidate, ctx, hooks) || !await deps.store.claim(deliveryId)) continue;
     await attemptMerge(candidate, listedVerdict.issue, deliveryId, ctx, hooks.merge);
     return;
@@ -1106,7 +1107,7 @@ async function attemptMerge(candidate: MergeCandidate, issue: number, deliveryId
   const alert = await notify(ctx, result.ok ? ctx.messages.autoMerged(pull.number, issue, pull.title) : ctx.messages.mergeFailed(pull.number, issue, pull.title, result.reason));
   const detail = result.ok ? `#${issue}` : `#${issue}: ${result.reason}`;
   // No `issue` on the row: a row of an issue ends its wait for a dependency, and a merge is no decision on it.
-  await record(deliveryId, {kind: 'skip', ref: pullRef(pull), outcome: result.ok ? OUTCOME_AUTO_MERGED : OUTCOME_MERGE_FAILED, detail: withNotifyFailure(detail, alert)}, ctx);
+  await record(deliveryId, {kind: 'skip', ref: pullRef(pull.number), outcome: result.ok ? OUTCOME_AUTO_MERGED : OUTCOME_MERGE_FAILED, detail: withNotifyFailure(detail, alert)}, ctx);
 }
 
 /**
@@ -1121,11 +1122,11 @@ function pullsOf(ctx: Ctx): PullsClient | null {
 
 /**
  * The ref of a pull request's row.
- * @param pull - The pull request
+ * @param pull - The pull request's number
  * @returns `pr#<n>`
  */
-function pullRef(pull: GithubPullRequest): string {
-  return `${PULL_REF_PREFIX}${pull.number}`;
+function pullRef(pull: number): string {
+  return `${PULL_REF_PREFIX}${pull}`;
 }
 
 /**

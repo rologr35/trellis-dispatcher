@@ -22,11 +22,16 @@ export const MERGE_LOOKUPS = 20;
 /** The check runs of a head, as the merge reads them. */
 export type ChecksState = 'success' | 'failure' | 'pending' | 'missing';
 
-/** A pull request the merge decides on: the pull request, the thread of its issue, and its checks. */
-export interface MergeCandidate {
+/** What the merge decides on: the pull request, the thread of its issue, and its checks. */
+export interface MergeReading {
   pull: GithubPullRequest;
   thread: IssueThread;
   checks: ChecksState;
+}
+
+/** A pull request the rule accepted, as the merge hooks receive it: its reading and its issue's class. */
+export interface MergeCandidate extends MergeReading {
+  issueClass: string;
 }
 
 /** What `hooks.merge` answers: merged, or why not. */
@@ -90,7 +95,7 @@ export function pullVerdict(pull: GithubPullRequest, config: DispatcherConfig): 
  * @param config - The merge, the labels and what a plan is read with
  * @returns The verdict
  */
-export function mergeVerdict(candidate: MergeCandidate, config: DispatcherConfig): MergeVerdict {
+export function mergeVerdict(candidate: MergeReading, config: DispatcherConfig): MergeVerdict {
   const listed = pullVerdict(candidate.pull, config);
   if(!listed.eligible) return listed;
   const {issue} = candidate.thread;

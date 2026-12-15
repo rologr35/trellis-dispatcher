@@ -1827,6 +1827,7 @@ describe('scheduled: mergeReady', () => {
     expect(candidate.pull).toMatchObject({number: 20, headSha: 'abc'});
     expect(candidate.thread.issue.number).toBe(7);
     expect(candidate.checks).toBe('success');
+    expect(candidate.issueClass).toBe('S');
     expect(mergeRows(h)).toEqual([expect.objectContaining({delivery_id: 'merge:20:abc', kind: 'skip', issue: null, ref: 'pr#20', outcome: OUTCOME_AUTO_MERGED, detail: '#7'})]);
     expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);
     const reads = h.github.calls.length;
@@ -1969,6 +1970,13 @@ describe('scheduled: mergeReady', () => {
     const h = merging({github: {pullRequests, checkRuns: {}}});
     await h.tick();
     expect(h.github.calls.filter(each => each.method === 'checkRuns')).toHaveLength(MERGE_CANDIDATES);
+  });
+
+  it('alerts a token refused for the listing, and reads nothing more', async () => {
+    const h = merging({github: {failing: {openPullRequests: 401}}});
+    await h.tick();
+    expect(h.github.calls.map(each => each.method)).not.toContain('checkRuns');
+    expect(h.notifier.sent).toEqual([messages(h.config).invalidToken()]);
   });
 
   it('alerts a refused token once a day, and merges nothing', async () => {

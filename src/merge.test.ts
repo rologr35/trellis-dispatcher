@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
 import type {CheckRun, GithubComment} from './github/api';
 import type {IssueThread} from './holds';
-import {checksState, type MergeCandidate, mergeVerdict, pullVerdict} from './merge';
+import {checksState, type MergeReading, mergeVerdict, pullVerdict} from './merge';
 import {githubIssue, githubPullRequest} from './testing';
 
 const INPUT: DispatcherConfigInput = {
@@ -32,7 +32,7 @@ function thread(fields: Parameters<typeof githubIssue>[0] = {}, comments: Github
 }
 
 /** A candidate that merges, with what differs. */
-function candidate(fields: Partial<MergeCandidate> = {}): MergeCandidate {
+function candidate(fields: Partial<MergeReading> = {}): MergeReading {
   return {pull: githubPullRequest({number: 20, branch: '7-thing', headSha: 'abc', base: 'main', sameRepository: true}), thread: thread(), checks: 'success', ...fields};
 }
 
@@ -89,7 +89,7 @@ describe('mergeVerdict', () => {
     expect(mergeVerdict(candidate({pull, thread: thread({labels: ['M']})}), CONFIG)).toEqual({eligible: true, issueClass: 'M'});
   });
 
-  it.each<[string, Partial<MergeCandidate>, string]>([
+  it.each<[string, Partial<MergeReading>, string]>([
     ['a draft', {pull: {...candidate().pull, draft: true}}, 'draft'],
     ['an issue that is a pull request', {thread: thread({pull: true})}, 'issue #7 is a pull request'],
     ['an issue closed', {thread: thread({open: false})}, 'issue #7 closed'],
