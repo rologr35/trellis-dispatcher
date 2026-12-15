@@ -1,6 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_DEFERRED, OUTCOME_MERGE_FAILED, OUTCOME_MERGE_WAITING, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, type MovablePass, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_DEFERRED, OUTCOME_MERGE_FAILED, OUTCOME_MERGE_WAITING, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
 import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type EventStore, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult} from './merge';
@@ -2248,6 +2248,11 @@ describe('scheduled: mergeReady', () => {
 
   it('refuses a core pass named twice in hooks.passes', () => {
     expect(() => createDispatcher(configOf({merge: MERGE}), {hooks: {merge: async () => ({ok: true}), passes: ['mergeReady', 'mergeReady']}})).toThrow('mergeReady');
+  });
+
+  it('refuses a name in hooks.passes that is no core pass it may place', () => {
+    const passes = ['expireStalePending'] as unknown as readonly MovablePass[];
+    expect(() => createDispatcher(configOf({merge: MERGE}), {hooks: {merge: async () => ({ok: true}), passes}})).toThrow('expireStalePending');
   });
 
   it('through the real clients, reads the workflow through Actions and requests no merge, no branch update and no GraphQL', async () => {

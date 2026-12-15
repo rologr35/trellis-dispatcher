@@ -504,7 +504,7 @@ describe.each(STORES)('%s', (_name, open) => {
   });
 
   describe('releaseTookLabel', () => {
-    const wait =(issue: number) => store.append({kind: 'skip', issue, outcome: `${HOLD_WAITING}#6`, detail: 'removeLabel 500 busy'});
+    const wait = (issue: number) => store.append({kind: 'skip', issue, outcome: `${HOLD_WAITING}#6`, detail: 'removeLabel 500 busy'});
     const row = (issue: number, outcome: string) => store.append({kind: 'skip', ref: releaseRef(issue), outcome});
 
     it('answers whether the latest release since the hold took the label, not a failed one', async () => {
