@@ -95,8 +95,8 @@ export function workflowRun(runs: readonly WorkflowRun[], workflow: string): Wor
 
 /**
  * The state of a head read through a workflow run: `missing` with no run, else `checksState` over
- * the run's jobs, each a check run of its name; but a required job not listed yet is `pending` while
- * the run goes on, since a job that waits on another may be listed late.
+ * the run's jobs, each a check run of its name; but while the run goes on, what is not a failure is
+ * `pending`, since a job that waits on another may be listed late: a run is green only once completed.
  * @param run - The run `workflowRun` picked, if any
  * @param jobs - Its jobs and their total
  * @param required - The jobs that must be among them, successful
@@ -105,7 +105,7 @@ export function workflowRun(runs: readonly WorkflowRun[], workflow: string): Wor
 export function workflowState(run: WorkflowRun | undefined, jobs: CheckRuns, required: readonly string[]): ChecksState {
   if(!run) return 'missing';
   const state = checksState(jobs, required);
-  return state === 'missing' && run.status !== 'completed' ? 'pending' : state;
+  return state !== 'failure' && run.status !== 'completed' ? 'pending' : state;
 }
 
 /**

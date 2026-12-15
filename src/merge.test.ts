@@ -194,6 +194,7 @@ describe('workflowState', () => {
     ['a job still running', workflow(1, {status: 'in_progress', conclusion: ''}), [run('test'), run('e2e', '', 'in_progress')], undefined, 'pending'],
     ['a required job not listed while the run goes on', workflow(1, {status: 'in_progress', conclusion: ''}), [run('lint')], undefined, 'pending'],
     ['a required job not listed once the run completed', workflow(1), [run('lint')], undefined, 'missing'],
+    ['every listed job green while the run goes on, a later job not listed yet', workflow(1, {status: 'in_progress', conclusion: ''}), [run('test')], undefined, 'pending'],
     ['more jobs than one page read', workflow(1), [run('test')], 101, 'failure']
   ])('answers %s', (_name, picked, jobs, total, expected) => {
     expect(workflowState(picked, {total: total ?? jobs.length, runs: jobs}, ['test'])).toBe(expected);
