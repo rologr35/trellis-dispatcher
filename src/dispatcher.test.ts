@@ -2268,13 +2268,11 @@ describe('scheduled: mergeReady', () => {
     expect(h.notifier.sent).toEqual([messages(h.config).mergeFailed(20, 7, 'feat: x', 'odd')]);
   });
 
-  it('reads a next or a then on a merge that went through as the merge', async () => {
-    for(const key of ['next', 'then']) {
-      const h = merging({merge: async () => ({ok: true, [key]: 'wait'} as unknown as MergeResult)});
-      await h.tick();
-      expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_AUTO_MERGED})]);
-      expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);
-    }
+  it.each(['next', 'then'])('reads a %s on a merge that went through as the merge', async key => {
+    const h = merging({merge: async () => ({ok: true, [key]: 'wait'} as unknown as MergeResult)});
+    await h.tick();
+    expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_AUTO_MERGED})]);
+    expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);
   });
 
   it('runs mergeReady where hooks.passes names it, and not at its own place', async () => {
