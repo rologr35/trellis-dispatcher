@@ -72,6 +72,10 @@ export interface DispatcherConfig {
    * core merges nothing and asks neither merge hook.
    */
   merge?: MergeConfig;
+  /** A cap on the fires of the executor routines per window; absent, no cap. */
+  quota?: QuotaConfig;
+  /** The continuous mode: the issues queued with its label start as runs end; absent, nothing is chained. */
+  chain?: ChainConfig;
   /**
    * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
    * every retry, and one tick for its give-up alert, must fit in the window.
@@ -97,6 +101,22 @@ export interface MergeConfig {
   classes: Readonly<Record<string, RegExp | null>>;
   /** The check runs that must be on the head and successful; never empty, so a check not yet created is never read as green. */
   checks: readonly string[];
+}
+
+/** At most `fires` fires of the routines of `routines.executor` in any `windowHours`. */
+export interface QuotaConfig {
+  /** Whole and positive. */
+  fires: number;
+  /** Positive. */
+  windowHours: number;
+}
+
+/** The queue of the continuous mode: see `advanceChain` in `src/dispatcher.ts`. */
+export interface ChainConfig {
+  /** The label that queues an issue; none of the run, human, not-ready or class labels. */
+  label: string;
+  /** How many executor fires may be open when the chain starts one; whole and positive. */
+  maxInFlight: number;
 }
 
 /** What a consumer passes: the required keys, and any default it changes. */
@@ -130,6 +150,9 @@ export interface DispatcherConfigInput {
   noGates?: RegExp | string;
   /** Each class maps to `true` or to its mark, a pattern or its source read as `amendmentHeading` is. */
   merge?: {base: string; classes: Readonly<Record<string, true | RegExp | string>>; checks: readonly string[];};
+  quota?: QuotaConfig;
+  /** `maxInFlight` is 1 by default. */
+  chain?: {label: string; maxInFlight?: number;};
   timings?: Partial<DispatcherConfig['timings']>;
 }
 
@@ -180,14 +203,15 @@ export const DEFAULTS = {
     maxRetries: 8,
     retryWindowHours: 12,
     pendingAfterMinutes: MIN_PENDING_AGE_MINUTES
-  }
-} as const satisfies Omit<DispatcherConfig, 'repository' | 'labels' | 'routines' | 'targets'> & {labels: Omit<DispatcherConfig['labels'], 'run' | 'notReady'>;};
+  },
+  chain: {maxInFlight: 1}
+} as const satisfies Omit<DispatcherConfig, 'repository' | 'labels' | 'routines' | 'targets' | 'chain'> & {labels: Omit<DispatcherConfig['labels'], 'run' | 'notReady'>; chain: Omit<ChainConfig, 'label'>;};
 
 const LOCALES: readonly string[] = ['en', 'es'];
 
 /** The keys an input may carry, per level: any other one is a typo, refused by name. */
 const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
-  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'amendmentHeading', 'noGates', 'merge', 'timings'],
+  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'amendmentHeading', 'noGates', 'merge', 'quota', 'chain', 'timings'],
   repository: ['owner', 'name'],
   labels: ['run', 'notReady', 'human', 'classes', 'humanOnlyClasses'],
   routines: ['executor'],
@@ -195,6 +219,8 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
   pullRequest: ['issueBranch', 'closeOn', 'closeDeclared'],
   'pullRequest.closeOn': ['opened', 'label'],
   merge: ['base', 'classes', 'checks'],
+  quota: ['fires', 'windowHours'],
+  chain: ['label', 'maxInFlight'],
   timings: Object.keys(DEFAULTS.timings)
 };
 
@@ -252,6 +278,8 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   const noGates = testPattern(given.noGates);
   if(given.noGates !== undefined && noGates === null) invalid.push('noGates');
   const merge = given.merge === undefined ? undefined : mergeOf(given.merge, labels, invalid);
+  const quota = given.quota === undefined ? undefined : quotaOf(given.quota, invalid);
+  const chain = given.chain === undefined ? undefined : chainOf(given.chain, labels, invalid);
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
@@ -295,6 +323,8 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
       ...amendmentHeading === null ? {} : {amendmentHeading},
       ...noGates === null ? {} : {noGates},
       ...merge === undefined ? {} : {merge},
+      ...quota === undefined ? {} : {quota},
+      ...chain === undefined ? {} : {chain},
       timings: {...DEFAULTS.timings, ...valid.timings}
     }
   };
@@ -453,6 +483,58 @@ function mergeOf(value: unknown, labels: Record<string, unknown>, invalid: strin
   if(!labelList(value.checks) || value.checks.length === 0) invalid.push('merge.checks');
   if(invalid.length > before) return undefined;
   return {base: value.base as string, classes, checks: value.checks as readonly string[]};
+}
+
+/**
+ * The quota of an input, its faults pushed by path.
+ * @param value - What the input gave as `quota`
+ * @param invalid - Where the faults go
+ * @returns The quota, or undefined when it has a fault
+ */
+function quotaOf(value: unknown, invalid: string[]): QuotaConfig | undefined {
+  if(!isObject(value)) {
+    invalid.push('quota');
+    return undefined;
+  }
+  const before = invalid.length;
+  if(!wholePositive(value.fires)) invalid.push('quota.fires');
+  if(!positive(value.windowHours)) invalid.push('quota.windowHours');
+  if(invalid.length > before) return undefined;
+  return {fires: value.fires as number, windowHours: value.windowHours as number};
+}
+
+/**
+ * The chain of an input, its faults pushed by path. Its label is none of the labels the core reads
+ * otherwise, as the input gives them or their defaults: one that is would start or hold a run by itself.
+ * @param value - What the input gave as `chain`
+ * @param labels - The input's labels
+ * @param invalid - Where the faults go
+ * @returns The chain, or undefined when it has a fault
+ */
+function chainOf(value: unknown, labels: Record<string, unknown>, invalid: string[]): ChainConfig | undefined {
+  if(!isObject(value)) {
+    invalid.push('chain');
+    return undefined;
+  }
+  const before = invalid.length;
+  const taken = [
+    labels.run,
+    labels.human ?? DEFAULTS.labels.human,
+    ...labelList(labels.notReady) ? labels.notReady : [],
+    ...labelList(labels.classes) ? labels.classes : DEFAULTS.labels.classes
+  ];
+  if(!nonEmpty(value.label) || taken.includes(value.label)) invalid.push('chain.label');
+  if(value.maxInFlight !== undefined && !wholePositive(value.maxInFlight)) invalid.push('chain.maxInFlight');
+  if(invalid.length > before) return undefined;
+  return {label: value.label as string, maxInFlight: (value.maxInFlight as number | undefined) ?? DEFAULTS.chain.maxInFlight};
+}
+
+function positive(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function wholePositive(value: unknown): value is number {
+  return positive(value) && Number.isInteger(value);
 }
 
 function validTimeZone(value: unknown): boolean {
