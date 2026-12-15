@@ -1,13 +1,13 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
 import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_FAILED, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type EventStore, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate} from './merge';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
 import {MINUTE_MS} from './time';
-import {FakeGithub, type FakeGithubData, MemoryEventStore, recordingFetch, type FetchFixture, signedWebhook} from './testing';
+import {FakeGithub, type FakeGithubData, githubIssue, MemoryEventStore, recordingFetch, type FetchFixture, signedWebhook} from './testing';
 
 const SECRET = 'webhook-secret';
 const FINISH = 'finish-secret';
@@ -2009,5 +2009,204 @@ describe('scheduled: mergeReady', () => {
     expect(merge).toHaveBeenCalledTimes(1);
     expect(fetch.requests.some(each => new URL(each.url).pathname === '/repos/owner/repo/pulls')).toBe(true);
     expect(fetch.requests.filter(each => /\/merge|\/graphql|update-branch/.test(new URL(each.url).pathname))).toEqual([]);
+  });
+});
+
+describe('the quota', () => {
+  const QUOTA = {fires: 1, windowHours: 5};
+  const ISSUE_8 = {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']};
+
+  it('without quota or chain, fires as before and searches nothing', async () => {
+    const h = await started();
+    await h.post('/runs/finish', {issue: 7, routine: 'run-m', outcome: 'pr'});
+    await h.tick();
+    expect(h.github.calls.filter(call => call.method === 'search')).toEqual([]);
+  });
+
+  it('at the quota, holds a run label: the label off, a comment, no fire', async () => {
+    const h = await started({config: {quota: QUOTA}, github: {issues: {7: ISSUE_8, 8: ISSUE_8}}});
+    const response = await h.send('issues', labeled({issue: 8}), 'over');
+    expect(await response.text()).toBe('skipped: quota: 1 fires in 5 h');
+    expect(lastRow(h.store)).toMatchObject({delivery_id: 'over', kind: 'skip', issue: 8, class: 'M', outcome: 'quota: 1 fires in 5 h'});
+    expect(h.github.calls.filter(call => call.method !== 'issue' && call.method !== 'comments' && (call.args[0] as number) === 8)).toEqual([
+      {method: 'removeLabel', args: [8, 'autonomy-run']},
+      {method: 'comment', args: [8, messages(h.config).quotaHold(1, 5)]}
+    ]);
+    expect(h.fetch.requests).toHaveLength(1);
+  });
+
+  it('with chain, swaps the run label for the chain label, with no comment', async () => {
+    const h = await started({config: {quota: QUOTA, chain: {label: 'queued'}}, github: {issues: {7: ISSUE_8, 8: ISSUE_8}}});
+    await h.send('issues', labeled({issue: 8}));
+    expect(h.github.calls.filter(call => call.method !== 'issue' && call.method !== 'comments' && (call.args[0] as number) === 8)).toEqual([
+      {method: 'removeLabel', args: [8, 'autonomy-run']},
+      {method: 'addLabel', args: [8, 'queued']}
+    ]);
+    expect((await h.github.issue(8)).data?.labels).toEqual(['M', 'queued']);
+  });
+
+  it('holds a dependency first', async () => {
+    const h = await started({config: {quota: QUOTA}, github: {issues: {7: ISSUE_8, 8: {...ISSUE_8, body: `Depends on: #3\n\n${PLAN}`}, 3: {open: true}}}});
+    await h.send('issues', labeled({issue: 8}));
+    expect(lastRow(h.store)?.outcome).toBe(`${HOLD_WAITING}#3`);
+  });
+
+  it('under the quota fires, a fire before the window not counted', async () => {
+    const h = await started({config: {quota: {fires: 1, windowHours: 1}}, github: {issues: {7: ISSUE_8, 8: ISSUE_8}}});
+    await h.tick(61);
+    expect(await (await h.send('issues', labeled({issue: 8}))).text()).toBe('fired run-m');
+  });
+
+  it('with a store that cannot count, skips as quota unreadable, writes nothing on GitHub, alerts once a day, and the chain moves nothing', async () => {
+    const h = harness({config: {quota: QUOTA, chain: {label: 'queued'}}, github: {issues: {7: ISSUE_8, 9: {...ISSUE_8, labels: ['queued', 'M']}}, searchByQuery: true}});
+    const store: EventStore = h.store;
+    store.countFires = undefined;
+    expect(await (await h.send('issues', labeled())).text()).toBe(`skipped: ${OUTCOME_QUOTA_UNREADABLE}`);
+    await h.send('issues', labeled());
+    expect(h.github.calls.map(call => call.method).filter(method => method !== 'issue' && method !== 'comments')).toEqual([]);
+    expect(h.notifier.sent).toEqual([messages(h.config).quotaUnreadable()]);
+    await h.tick();
+    expect(h.github.calls.filter(call => call.method === 'addLabel')).toEqual([]);
+    expect(h.fetch.requests).toEqual([]);
+  });
+});
+
+describe('the chain', () => {
+  const queued = (createdAt: string, labels: string[] = ['queued', 'M']) => ({body: PLAN, authorAssociation: 'OWNER', labels, createdAt});
+  const QUEUE = {
+    7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M'], createdAt: '2026-11-01T00:00:00Z'},
+    8: queued('2026-12-05T00:00:00Z'),
+    9: queued('2026-12-03T00:00:00Z'),
+    10: queued('2026-12-01T00:00:00Z', ['queued', 'L']),
+    11: queued('2026-12-02T00:00:00Z', ['queued', 'M', 'human'])
+  };
+  const FINISH_7 = {issue: 7, routine: 'run-m', outcome: 'pr'};
+
+  /** Issue 7 running, 8 and 9 queued, 10 and 11 queued for a person only. */
+  function chained(options: {chain?: {label: string; maxInFlight?: number;}; quota?: {fires: number; windowHours: number;}; github?: FakeGithubData;} = {}) {
+    return started({config: {chain: options.chain ?? {label: 'queued'}, ...options.quota ? {quota: options.quota} : {}}, github: {issues: structuredClone(QUEUE), searchByQuery: true, ...options.github}});
+  }
+
+  const writes = (h: Harness) => h.github.calls.filter(call => call.method === 'addLabel' || call.method === 'removeLabel');
+
+  it('with no free slot, moves nothing', async () => {
+    const h = await chained();
+    await h.tick();
+    expect(writes(h)).toEqual([]);
+  });
+
+  it('on a finish, puts the run label on the oldest it may start, then takes the chain label off, logged chained', async () => {
+    const h = await chained();
+    expect((await h.post('/runs/finish', FINISH_7)).status).toBe(200);
+    expect(writes(h)).toEqual([
+      {method: 'addLabel', args: [9, 'autonomy-run']},
+      {method: 'removeLabel', args: [9, 'queued']}
+    ]);
+    expect(lastRow(h.store)).toMatchObject({delivery_id: `${CHAIN_DELIVERY_PREFIX}9:${START.toISOString()}`, kind: 'skip', issue: null, ref: chainRef(9), outcome: OUTCOME_CHAINED, detail: null});
+    expect((await h.github.issue(9)).data?.labels).toEqual(['M', 'autonomy-run']);
+    expect(await (await h.send('issues', labeled({issue: 9}))).text()).toBe('fired run-m');
+  });
+
+  it('searches the queue label, without the run label, the human label and the classes only a person starts, oldest first', async () => {
+    const h = await chained();
+    await h.post('/runs/finish', FINISH_7);
+    expect(h.github.calls.filter(call => call.method === 'search').map(call => call.args[0])).toEqual([
+      'is:issue is:open label:"queued" label:"autonomy-run"',
+      'is:issue is:open label:"queued" -label:"autonomy-run" -label:"human" -label:"L" sort:created-asc'
+    ]);
+  });
+
+  it('starts no stale hit, nor one the run label would not fire, and starts the next', async () => {
+    const issues = {...structuredClone(QUEUE), 9: {...QUEUE[9], labels: ['M']}, 8: {...QUEUE[8], labels: ['queued', 'M', 'not-ready']}, 12: queued('2026-12-06T00:00:00Z')};
+    const h = await chained({github: {issues, searchByQuery: false}});
+    vi.spyOn(h.github, 'search').mockImplementation(async query => ({ok: true, status: 200, data: query.includes('-label') ? [9, 8, 12].map(number => githubIssue({number})) : []}));
+    await h.post('/runs/finish', FINISH_7);
+    expect(writes(h)).toEqual([
+      {method: 'addLabel', args: [12, 'autonomy-run']},
+      {method: 'removeLabel', args: [12, 'queued']}
+    ]);
+  });
+
+  it('starts nothing at the quota', async () => {
+    const h = await chained({quota: {fires: 1, windowHours: 5}});
+    await h.post('/runs/finish', FINISH_7);
+    expect(writes(h)).toEqual([]);
+  });
+
+  it('fills every free slot up to maxInFlight, one issue per advance', async () => {
+    const h = await chained({chain: {label: 'queued', maxInFlight: 2}});
+    await h.tick();
+    expect(writes(h).filter(call => call.method === 'addLabel')).toEqual([{method: 'addLabel', args: [9, 'autonomy-run']}]);
+  });
+
+  it('repairs only an issue that carries both labels as read now, not a stale hit of the search', async () => {
+    const h = await chained();
+    vi.spyOn(h.github, 'search').mockImplementation(async query => ({ok: true, status: 200, data: query.includes('-label') ? [] : [githubIssue({number: 8, labels: ['queued', 'autonomy-run']})]}));
+    await h.tick();
+    expect(writes(h)).toEqual([]);
+  });
+
+  it('leaves both labels when the removal fails, and the next advance takes the chain label off', async () => {
+    const h = await chained();
+    vi.spyOn(h.github, 'removeLabel').mockResolvedValueOnce({ok: false, status: 500, error: 'busy'});
+    await h.post('/runs/finish', FINISH_7);
+    expect(lastRow(h.store)).toMatchObject({ref: chainRef(9), outcome: OUTCOME_CHAINED, detail: 'removeLabel 500 busy'});
+    expect((await h.github.issue(9)).data?.labels).toEqual(['queued', 'M', 'autonomy-run']);
+    await h.tick();
+    expect((await h.github.issue(9)).data?.labels).toEqual(['M', 'autonomy-run']);
+  });
+
+  it('logs a put that fails, alerts it once a day, and leaves the issue queued', async () => {
+    const h = await chained({github: {issues: structuredClone(QUEUE), searchByQuery: true, failing: {addLabel: 500}}});
+    await h.post('/runs/finish', FINISH_7);
+    expect(h.notifier.sent).toContain(messages(h.config).chainFailed({issue: 9}, 'addLabel 500 addLabel failed'));
+    h.notifier.sent.length = 0;
+    await h.post('/runs/finish', FINISH_7);
+    await h.tick();
+    const failed = h.store.rows.filter(row => row.outcome === OUTCOME_CHAIN_FAILED);
+    expect(failed).toHaveLength(2);
+    expect(failed[0]).toMatchObject({issue: null, ref: chainRef(9), detail: '500 addLabel failed'});
+    expect(h.notifier.sent.filter(message => message.includes('stays queued'))).toEqual([]);
+    expect(h.store.rows.filter(row => row.delivery_id?.startsWith(`${CHAIN_DELIVERY_PREFIX}alert:9:`))).toHaveLength(1);
+    expect((await h.github.issue(9)).data?.labels).toEqual(['queued', 'M']);
+  });
+
+  it('writes no row that ends a wait for a dependency', async () => {
+    const h = await chained();
+    await h.store.append({kind: 'skip', issue: 9, outcome: `${HOLD_WAITING}#3`});
+    await h.post('/runs/finish', FINISH_7);
+    expect(lastRow(h.store)?.outcome).toBe(OUTCOME_CHAINED);
+    expect(await h.store.heldForDependency()).toEqual([9]);
+  });
+
+  it('advances when a stop mark closes a fire', async () => {
+    const h = await chained();
+    await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+    expect(writes(h)[0]).toEqual({method: 'addLabel', args: [9, 'autonomy-run']});
+  });
+
+  it('advances on the cron, after labelUnblocked', async () => {
+    const h = await chained();
+    await h.store.append({kind: 'finish', issue: 7, routine: 'run-m', outcome: 'pr'});
+    const order: string[] = [];
+    const search = h.github.search.bind(h.github);
+    vi.spyOn(h.github, 'search').mockImplementation(async (query, pages) => {
+      order.push('search');
+      return search(query, pages);
+    });
+    vi.spyOn(h.store, 'heldForDependency').mockImplementation(async () => {
+      order.push('heldForDependency');
+      return [];
+    });
+    await h.tick();
+    expect(writes(h)[0]).toEqual({method: 'addLabel', args: [9, 'autonomy-run']});
+    expect(order.indexOf('heldForDependency')).toBeLessThan(order.indexOf('search'));
+  });
+
+  it('answers a finish even when the advance throws', async () => {
+    const h = await chained();
+    vi.spyOn(h.github, 'search').mockRejectedValue(new Error('boom'));
+    expect(await (await h.post('/runs/finish', FINISH_7)).text()).toBe('recorded');
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('boom'));
   });
 });
