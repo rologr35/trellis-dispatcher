@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {afterAnswer, consoleNotifier, withNotifyFailure} from './notifier';
+import {afterAnswer, alertFailure, consoleNotifier, withNotifyFailure} from './notifier';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -26,6 +26,13 @@ describe('withNotifyFailure', () => {
   it('is the failure alone without a detail, and says unknown without an error', () => {
     expect(withNotifyFailure(undefined, {ok: false, error: 'down'})).toBe('alert failed: down');
     expect(withNotifyFailure('', {ok: false})).toBe('alert failed: unknown');
+  });
+});
+
+describe('alertFailure', () => {
+  it('is the one text of a failed alert', () => {
+    expect(alertFailure({ok: false, error: 'down'})).toBe('alert failed: down');
+    expect(alertFailure({ok: false})).toBe('alert failed: unknown');
   });
 });
 

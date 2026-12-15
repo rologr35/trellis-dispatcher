@@ -841,6 +841,16 @@ describe('alerts after the answer', () => {
     expect(h.background).toEqual([]);
   });
 
+  it('awaits the alert of a once-a-day claim, so its row keeps the failure', async () => {
+    const h = harness({waitUntil: true, config: {quota: {fires: 1, windowHours: 5}}});
+    const store: EventStore = h.store;
+    store.countFires = undefined;
+    h.notifier.result = {ok: false, error: 'down'};
+    await h.send('issues', labeled());
+    expect(h.store.rows.find(row => row.delivery_id?.startsWith('quota-unreadable:'))?.detail).toBe('alert failed: down');
+    expect(h.background).toEqual([]);
+  });
+
   it('keeps /runs/waiting and /runs/finish awaiting their alerts', async () => {
     const h = await started({waitUntil: true});
     await h.settle();

@@ -10,9 +10,10 @@ import {consoleNotifier, type Notifier, type NotifyResult} from './notifier';
 export const TELEGRAM_TEXT_LIMIT = 4096;
 
 /**
- * How long one send waits for Telegram before it gives up: an alert is awaited on the webhook, the
- * finish route and the cron. It bounds each send, not a request: one that sends several alerts (a
- * merged pull request whose declared closes fail) can wait this long for each.
+ * How long one send waits for Telegram before it gives up. It bounds each send, not a request. An
+ * alert is awaited on the finish route, the cron, a hook's own send and the alerts that keep their
+ * result in a row; with `deps.waitUntil`, the other alerts of a webhook go after the answer, one after
+ * another, so the runtime's 30 s of `waitUntil` fit about six that all hang.
  */
 export const TELEGRAM_TIMEOUT_MS = 5000;
 

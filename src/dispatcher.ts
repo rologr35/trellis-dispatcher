@@ -1336,6 +1336,8 @@ async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
 
 /**
  * Sends an alert once per delivery: the claim decides who sends it, and its row says how it went.
+ * Always awaited, even on a delivery whose other alerts go after the answer: the claim is spent, so
+ * a failure only the log knew would lose the alert for good.
  * @param ctx - The context
  * @param deliveryId - The delivery the alert is sent under
  * @param message - The alert
@@ -1343,7 +1345,7 @@ async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
  */
 async function alertOnce(ctx: Ctx, deliveryId: string, message: string): Promise<boolean> {
   if(!await ctx.deps.store.claim(deliveryId)) return false;
-  const alert = await notify(ctx, message);
+  const alert = await notify({...ctx, alerts: undefined}, message);
   await record(deliveryId, {kind: 'skip', outcome: OUTCOME_ALERTED, detail: withNotifyFailure(undefined, alert)}, ctx);
   return true;
 }
