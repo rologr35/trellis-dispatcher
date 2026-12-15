@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.5.0
+npm install github:rologr35/trellis-dispatcher#v0.6.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -100,6 +100,7 @@ Every secret is a Worker secret, set with `npx wrangler secret put <NAME>`. The 
 | `FINISH_SECRET` | The bearer of `POST /runs/finish` and `POST /runs/waiting`. Every routine holds it. |
 | `FIRE_URL_<ROUTINE>__<LOGIN>`, `FIRE_TOKEN_<ROUTINE>__<LOGIN>` | The fire URL and token of one person's routine. |
 | `FIRE_URL_<ROUTINE>`, `FIRE_TOKEN_<ROUTINE>` | The routine's fire URL and token when the person who labelled has none of their own. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional. The bot and the chat the alerts go to, with `telegramFromEnv` (see [Alerts to Telegram](#alerts-to-telegram)). Without both, the template alerts to the Worker's log. |
 
 `envTargets` upper-cases the routine and the login, and turns any character outside `A-Z0-9` into an underscore: routine `executor-s` of login `alice` is `FIRE_URL_EXECUTOR_S__ALICE`. A level counts only with both its URL and its token set. A fire token spends and signs as the person whose routine it fires.
 
@@ -239,7 +240,26 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `merge` | The merge of the pull request the core picked, with your own token. Required with `merge` in the configuration. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
-The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log. Every alert and comment text is in `src/messages/`, in `en` and `es`.
+The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log; `telegramFromEnv` sends to a Telegram chat (see [Alerts to Telegram](#alerts-to-telegram)). Every alert and comment text is in `src/messages/`, in `en` and `es`.
+
+## Alerts to Telegram
+
+`trellis-dispatcher/telegram` sends each alert to a Telegram chat, through the bot API's `sendMessage`: plain text, no parse mode, link previews off.
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`); it answers the bot token.
+2. Write to the bot from the chat that will get the alerts (or add it to a group), then read the chat id in `https://api.telegram.org/bot<token>/getUpdates`, as `message.chat.id`.
+3. Set both as Worker secrets: `npx wrangler secret put TELEGRAM_BOT_TOKEN` and `npx wrangler secret put TELEGRAM_CHAT_ID`.
+
+Pass the notifier where the dispatcher is built, with the fetch of the deps, as the template does:
+
+```ts
+const deps = {store: new D1EventStore(env.DB), fetch: fetch.bind(globalThis), now: () => new Date()};
+const dispatcher = createDispatcher(config, {notifier: telegramFromEnv(env, deps.fetch)});
+```
+
+`telegramFromEnv` answers `consoleNotifier` when neither secret is set, so a Worker without a chat logs its alerts. With one set and not the other, every alert fails as `telegram not configured`, so the mistake shows. `telegramNotifier({token, chatId, fetch})` takes the values directly.
+
+A text over Telegram's 4096 characters is cut, ending with `…`. A send that fails is not retried: the row of the decision it reported keeps `alert failed: telegram <status> <description>` (or the network error) in its detail, with the bot token replaced by `***`.
 
 ## Your own GitHub events
 
@@ -423,6 +443,14 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.6.0
+
+No new migration.
+
+- `telegramNotifier` and `telegramFromEnv`, in `trellis-dispatcher/telegram`, send the alerts to a Telegram chat (see [Alerts to Telegram](#alerts-to-telegram)). The template passes `telegramFromEnv` as its notifier.
+
+What a 0.5.0 consumer changes: nothing. A Worker built from the template alerts to its log until it sets both Telegram secrets.
 
 ### 0.5.0
 
