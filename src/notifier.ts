@@ -33,3 +33,37 @@ export function withNotifyFailure(detail: string | undefined, result: NotifyResu
   const failure = `alert failed: ${result.error ?? 'unknown'}`;
   return detail ? `${detail} | ${failure}` : failure;
 }
+
+/**
+ * Logs an alert that did not go out, in the one line the log keeps for it.
+ * @param result - How the alert went
+ */
+export function logFailedAlert(result: NotifyResult): void {
+  if(!result.ok) console.error(`alert failed: ${result.error ?? 'unknown'}`);
+}
+
+/**
+ * A notifier that answers at once and sends after the answer: each alert goes on one chain, so
+ * they reach `notifier` in the order they were sent, and each is handed to `waitUntil` so the
+ * runtime keeps the request's background work alive for it. What the send answers, or throws,
+ * is only logged: the caller has long gone on, and the result is `{ok: true}`.
+ * @param notifier - Where the alerts go
+ * @param waitUntil - The runtime's `ctx.waitUntil`
+ * @returns The notifier a request that must not wait for its alerts uses
+ */
+export function afterAnswer(notifier: Notifier, waitUntil: (promise: Promise<unknown>) => void): Notifier {
+  let chain: Promise<unknown> = Promise.resolve();
+  return {
+    async send(message) {
+      chain = chain.then(async () => {
+        try {
+          logFailedAlert(await notifier.send(message));
+        } catch(err) {
+          console.error(`alert failed: ${String(err)}`);
+        }
+      });
+      waitUntil(chain);
+      return {ok: true};
+    }
+  };
+}

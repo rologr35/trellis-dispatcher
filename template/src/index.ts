@@ -44,13 +44,13 @@ function dispatcherOf(env: Env, fetch: Deps['fetch']): {dispatcher: Dispatcher;}
  * @param env - The bindings
  * @returns The deps
  */
-function depsOf(env: Env): Deps {
-  return {store: new D1EventStore(env.DB), fetch: fetch.bind(globalThis), now: () => new Date()};
+function depsOf(env: Env, waitUntil?: (promise: Promise<unknown>) => void): Deps {
+  return {store: new D1EventStore(env.DB), fetch: fetch.bind(globalThis), now: () => new Date(), ...waitUntil ? {waitUntil} : {}};
 }
 
 export default {
-  async fetch(request, env) {
-    const deps = depsOf(env);
+  async fetch(request, env, ctx) {
+    const deps = depsOf(env, ctx.waitUntil.bind(ctx));
     const built = dispatcherOf(env, deps.fetch);
     if('invalid' in built) {
       // The keys go to the log only: the answer reaches whoever calls, signed or not.

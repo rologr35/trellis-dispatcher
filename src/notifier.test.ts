@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {consoleNotifier, withNotifyFailure} from './notifier';
+import {afterAnswer, consoleNotifier, withNotifyFailure} from './notifier';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -26,5 +26,23 @@ describe('withNotifyFailure', () => {
   it('is the failure alone without a detail, and says unknown without an error', () => {
     expect(withNotifyFailure(undefined, {ok: false, error: 'down'})).toBe('alert failed: down');
     expect(withNotifyFailure('', {ok: false})).toBe('alert failed: unknown');
+  });
+});
+
+describe('afterAnswer', () => {
+  it('answers at once, sends in order, and logs a failure instead of throwing', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const sent: string[] = [];
+    const background: Promise<unknown>[] = [];
+    const notifier = afterAnswer({send: async message => {
+      sent.push(message);
+      if(message === 'two') throw new Error('boom');
+      return message === 'one' ? {ok: false, error: 'down'} : {ok: true};
+    }}, promise => void background.push(promise));
+    expect(await Promise.all(['one', 'two', 'three'].map(message => notifier.send(message)))).toEqual([{ok: true}, {ok: true}, {ok: true}]);
+    await Promise.all(background);
+    expect(sent).toEqual(['one', 'two', 'three']);
+    expect(errors.mock.calls).toEqual([['alert failed: down'], ['alert failed: Error: boom']]);
+    errors.mockRestore();
   });
 });

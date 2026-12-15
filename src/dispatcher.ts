@@ -7,7 +7,7 @@ import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type
 import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
 import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
-import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
+import {afterAnswer, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
 import {HOUR_MS, MINUTE_MS} from './time';
 
@@ -43,6 +43,13 @@ export interface Deps {
   github?: GithubClient;
   /** The reads of the merge; by default real ones on `fetch`, from `GITHUB_TOKEN`, built only with `merge` in the configuration. */
   pulls?: PullsClient;
+  /**
+   * The Worker's `ctx.waitUntil`, bound. With it, the alerts of a GitHub delivery go after the answer,
+   * in the order sent, so a notifier that hangs cannot hold the answer past GitHub's 10 s; the
+   * rows of that delivery then carry no `alert failed`, which is only logged. Without it the alerts are
+   * awaited. The cron passes and `/runs/*` always await theirs.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /** What a request is handled with, and what every hook receives. */
@@ -243,7 +250,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
   const notifier = options.notifier ?? consoleNotifier;
   const catalogue = messages(config);
   const routes: Readonly<Record<string, (request: Request, ctx: Ctx) => Promise<Response>>> = {
-    '/github': (request, ctx) => handleGithub(request, ctx, hooks),
+    '/github': (request, ctx) => handleGithub(request, ctx.deps.waitUntil ? {...ctx, notifier: afterAnswer(ctx.notifier, ctx.deps.waitUntil)} : ctx, hooks),
     '/runs/finish': (request, ctx) => handleFinish(request, ctx, hooks),
     '/runs/waiting': (request, ctx) => handleWaiting(request, ctx)
   };
@@ -1446,7 +1453,7 @@ async function written(write: () => Promise<void>, what: string, event: Dispatch
  */
 async function notify(ctx: Ctx, message: string): Promise<NotifyResult> {
   const result = await ctx.notifier.send(message);
-  if(!result.ok) console.error(`alert failed: ${result.error ?? 'unknown'}`);
+  logFailedAlert(result);
   return result;
 }
 

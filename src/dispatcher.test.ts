@@ -53,6 +53,10 @@ interface Harness {
   notifier: ReturnType<typeof recordingNotifier>;
   config: DispatcherConfig;
   deps: Deps;
+  /** What the request handed to `waitUntil`, when the harness gives one. */
+  background: Promise<unknown>[];
+  /** Waits for what the request left in the background. */
+  settle(): Promise<void>;
   send(event: string, payload: unknown, delivery?: string): Promise<Response>;
   post(path: string, body: unknown, secret?: string, method?: string): Promise<Response>;
   /** Moves the clock on by some minutes and runs one cron tick at that moment. */
@@ -64,18 +68,20 @@ const START = new Date('2026-12-07T10:00:00Z');
 
 let deliveries = 0;
 
-function harness(options: {config?: Partial<DispatcherConfigInput>; github?: FakeGithubData; fires?: FetchFixture[]; hooks?: DispatcherHooks; env?: Record<string, unknown>; noGithub?: boolean;} = {}): Harness {
+function harness(options: {config?: Partial<DispatcherConfigInput>; github?: FakeGithubData; fires?: FetchFixture[]; hooks?: DispatcherHooks; env?: Record<string, unknown>; noGithub?: boolean; waitUntil?: boolean;} = {}): Harness {
   const clock = {at: START};
   const store = new MemoryEventStore(() => clock.at);
   const github = new FakeGithub({issues: {7: {body: PLAN, authorAssociation: 'OWNER', labels: ['autonomy-run', 'M']}}, ...options.github});
   const fetch = recordingFetch(options.fires ?? fireFixtures());
   const notifier = recordingNotifier();
   const config = configOf(options.config);
-  const deps: Deps = {store, fetch, now: () => clock.at, ...options.noGithub ? {} : {github, pulls: github}};
+  const background: Promise<unknown>[] = [];
+  const deps: Deps = {store, fetch, now: () => clock.at, ...options.noGithub ? {} : {github, pulls: github}, ...options.waitUntil ? {waitUntil: promise => void background.push(promise)} : {}};
   const dispatcher = createDispatcher(config, {hooks: options.hooks, notifier});
   const env = options.env ?? ENV;
   return {
-    store, github, fetch, notifier, config, deps,
+    store, github, fetch, notifier, config, deps, background,
+    settle: async () => void await Promise.all(background),
     send: async (event, payload, delivery = `d-${++deliveries}`) => dispatcher.fetch(await signedWebhook({secret: SECRET, event, delivery, payload}), env, deps),
     post: async (path, body, secret = FINISH, method = 'POST') => dispatcher.fetch(new Request(`https://dispatcher.example${path}`, {
       method,
@@ -757,6 +763,90 @@ describe('POST /runs/waiting', () => {
     const h = harness();
     h.notifier.result = {ok: false, error: 'down'};
     expect((await h.post('/runs/waiting', wait)).status).toBe(502);
+  });
+});
+
+describe('alerts after the answer', () => {
+  const merged = pull({action: 'closed', merged: true, body: 'Closes #3, closes #4, fixes #5'});
+  const closing = (options: Parameters<typeof harness>[0] = {}) => harness({config: {pullRequest: {closeDeclared: true}}, github: {issues: {3: {open: true}, 4: {open: true}, 5: {open: true}}, failing: {close: 500}}, ...options});
+  const alertOf = (issue: number) => messages(configOf()).closeFailed(issue, 20, 'close 500 close failed');
+  /** Answers within a second or fails the case, so a request that awaits a hung send is a failure and not a stuck suite. */
+  const within = async <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('the request awaited its alerts')), 1000))]);
+
+  it('answers with its claim completed and its row written while the notifier never answers', async () => {
+    const h = closing({waitUntil: true});
+    const started: string[] = [];
+    h.notifier.send = (message: string) => {
+      started.push(message);
+      return new Promise(() => undefined);
+    };
+    expect((await within(h.send('pull_request', merged))).status).toBe(200);
+    expect(h.store.rows.find(row => row.outcome === 'merged')?.detail).toBe('failed #3: close 500 close failed; failed #4: close 500 close failed; failed #5: close 500 close failed');
+    expect(h.store.rows.some(row => row.outcome === OUTCOME_PENDING)).toBe(false);
+    expect(started).toEqual([alertOf(3)]);
+  });
+
+  it('sends the alerts of one delivery in the order the core sent them', async () => {
+    const h = closing({waitUntil: true});
+    const started: string[] = [];
+    const gates: (() => void)[] = [];
+    h.notifier.send = async (message: string) => {
+      started.push(message);
+      await new Promise<void>(resolve => gates.push(resolve));
+      return {ok: true};
+    };
+    await within(h.send('pull_request', merged));
+    expect(started).toEqual([alertOf(3)]);
+    gates[0]();
+    await vi.waitFor(() => expect(started).toEqual([alertOf(3), alertOf(4)]));
+    gates[1]();
+    await vi.waitFor(() => expect(started).toHaveLength(3));
+    gates[2]();
+    await h.settle();
+    expect(started).toEqual([alertOf(3), alertOf(4), alertOf(5)]);
+  });
+
+  it('logs a send that fails, leaves the row as written, and survives a notifier that throws', async () => {
+    const h = closing({waitUntil: true});
+    h.notifier.result = {ok: false, error: 'down'};
+    await h.send('pull_request', merged);
+    await h.settle();
+    expect(errors).toHaveBeenCalledWith('alert failed: down');
+    expect(h.store.rows.find(row => row.outcome === 'merged')?.detail).not.toContain('alert failed');
+    h.notifier.send = async () => {
+      throw new Error('boom');
+    };
+    await h.send('pull_request', merged);
+    await expect(h.settle()).resolves.toBeUndefined();
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('boom'));
+  });
+
+  it('awaits its alerts when no waitUntil is given, and keeps the failure in the row', async () => {
+    const h = closing();
+    h.notifier.result = {ok: false, error: 'down'};
+    await h.send('pull_request', merged);
+    expect(h.notifier.sent).toEqual([alertOf(3), alertOf(4), alertOf(5)]);
+    expect(h.store.rows.find(row => row.outcome === 'merged')?.detail).toContain('failed #3: close 500 close failed | alert failed: down');
+  });
+
+  it('keeps /runs/waiting and /runs/finish awaiting their alerts', async () => {
+    const h = await started({waitUntil: true});
+    await h.settle();
+    h.background.length = 0;
+    h.notifier.result = {ok: false, error: 'down'};
+    expect((await h.post('/runs/waiting', {issue: 7, type: 'permission_prompt', message: 'Bash rm'})).status).toBe(502);
+    expect((await h.post('/runs/finish', {issue: 7, routine: 'run-m', outcome: 'noop'})).status).toBe(200);
+    expect(h.notifier.sent).toHaveLength(2);
+    expect(h.background).toEqual([]);
+  });
+
+  it('keeps a cron pass awaiting its alerts', async () => {
+    const h = await started({waitUntil: true});
+    await h.settle();
+    h.background.length = 0;
+    await h.tick(121);
+    expect(h.notifier.sent).toHaveLength(1);
+    expect(h.background).toEqual([]);
   });
 });
 
