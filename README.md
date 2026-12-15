@@ -174,11 +174,11 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
 **The quota.** With `quota`, a run label is held right before its fire, after the core's holds, `hooks.hold` and the `targets` check, when the fires of the executor routines started within the last `windowHours` reach `fires`. It is logged `quota: <n> fires in <h> h`:
 
 - without `chain`, the run label is taken off and a comment says to put it back once the window frees;
-- with `chain`, the run label is swapped for `chain.label`, with no comment, so the chain starts it once the window frees.
+- with `chain`, the run label is swapped for `chain.label`, with no comment, so the chain starts it once the window frees; but for a class of `labels.humanOnlyClasses`, which the chain never starts, it is taken off with the comment.
 
-A retry of a refused fire counts once it fires, but is not checked: its first fire was. The count is `EventStore.countFires`. A store of your own without it cannot count, so every run label under a quota is skipped as `quota unreadable`, with no write on GitHub, alerted once a day; the chain then moves nothing.
+A retry of a refused fire counts once it fires, but is not checked: its first fire was. The count is `EventStore.countFires`. A store of your own without it cannot count, so every run label under a quota is skipped as `quota unreadable`, with no write on GitHub, alerted once a day; the chain then moves nothing, and alerts the same, once a day.
 
-**The chain.** With `chain`, a person (or a routine of yours) queues an issue by putting `chain.label` on it. When a run ends (its report on `POST /runs/finish`, a stop mark, the run label taken off, its pull request opened or labelled as `pullRequest.closeOn` says) and on every cron tick, the core advances the chain:
+**The chain.** With `chain`, a person (or a routine of yours) queues an issue by putting `chain.label` on it. When a run ends (its report on `POST /runs/finish`, a stop mark, the run label taken off, its pull request opened or labelled as `pullRequest.closeOn` says) and on every cron tick, the core advances the chain. A report whose fire a GitHub event already closed does not advance it again. Each advance:
 
 1. It takes `chain.label` off any open issue that carries both it and the run label, as read now: a removal an earlier advance could not make.
 2. It stops when `maxInFlight` executor fires are open. A fire `sweepUnclosed` already alerted as dead is not counted.

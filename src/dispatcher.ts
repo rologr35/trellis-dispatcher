@@ -424,7 +424,7 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   const actor = labeled.sender || undefined;
   const target = ctx.config.targets(routine, actor, ctx.env);
   if(target === null) return skip(deliveryId, {...subject, issueClass, routine, outcome: OUTCOME_NO_TARGET, actor}, ctx, ctx.messages.noTarget(subject, routine));
-  const quota = await quotaHold(read.thread, {...ctx, github: ctx.github});
+  const quota = await quotaHold(read.thread, issueClass, {...ctx, github: ctx.github});
   if(quota) return skip(deliveryId, {...subject, issueClass, routine, outcome: quota.outcome, detail: quota.detail, actor}, ctx);
   const suffix = await hooks.fireSuffix?.(ctx) ?? '';
   return fire({deliveryId, subject, issueClass, routine, target, text: `#${labeled.issue}${suffix}`, actor}, ctx, hooks);
@@ -432,23 +432,36 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
 
 /**
  * The hold of a run at the quota, with its writes made: the run label off, and a comment, or with
- * `chain` the chain label on, so the chain fires it once the window frees. A store that cannot count
- * holds every run, unwritten, alerted once a day. A retry never comes here: its first fire was checked.
+ * `chain` the chain label on, so the chain fires it once the window frees; an issue of a class only a
+ * person starts, which the chain never starts, gets the comment. A store that cannot count holds
+ * every run, unwritten, alerted once a day. A retry never comes here: its first fire was checked.
  * @param thread - The issue about to fire
+ * @param issueClass - The class it fires as
  * @param ctx - The context, with its client
  * @returns The hold, or null when the run may fire
  */
-async function quotaHold(thread: IssueThread, ctx: Ctx & {github: GithubClient;}): Promise<{outcome: string; detail?: string;} | null> {
-  const {quota, chain} = ctx.config;
+async function quotaHold(thread: IssueThread, issueClass: string, ctx: Ctx & {github: GithubClient;}): Promise<{outcome: string; detail?: string;} | null> {
+  const {quota, chain, labels} = ctx.config;
   if(!quota) return null;
-  const spent = await quotaSpent(ctx, ctx.deps.now());
+  const now = ctx.deps.now();
+  const spent = await quotaSpent(ctx, now);
   if(spent === false) return null;
   if(spent === undefined) {
-    await alertOnce(ctx, `quota-unreadable:${ctx.deps.now().toISOString().slice(0, 10)}`, ctx.messages.quotaUnreadable());
+    await quotaUnreadable(ctx, now);
     return {outcome: OUTCOME_QUOTA_UNREADABLE};
   }
   const outcome = `${HOLD_QUOTA}${quota.fires} fires in ${quota.windowHours} h`;
-  return chain ? holdRun(thread, ctx, outcome, [chain.label]) : holdRun(thread, ctx, outcome, [], ctx.messages.quotaHold(quota.fires, quota.windowHours));
+  if(chain && !labels.humanOnlyClasses.includes(issueClass)) return holdRun(thread, ctx, outcome, [chain.label]);
+  return holdRun(thread, ctx, outcome, [], ctx.messages.quotaHold(quota.fires, quota.windowHours));
+}
+
+/**
+ * Alerts once a day a quota the store cannot count.
+ * @param ctx - The context
+ * @param now - The moment
+ */
+async function quotaUnreadable(ctx: Ctx, now: Date): Promise<void> {
+  await alertOnce(ctx, `quota-unreadable:${now.toISOString().slice(0, 10)}`, ctx.messages.quotaUnreadable());
 }
 
 /**
@@ -755,7 +768,8 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   const alert = !open && closed ? null : await notify(ctx, ctx.messages.finish(report));
   await ctx.deps.store.append({kind: 'finish', ...report, detail: alert ? withNotifyFailure(report.detail, alert) : report.detail});
   await hooks.onFinish?.(report, 'session_url' in body ? {...body, session_url: report.sessionUrl} : body, ctx);
-  await chainAfter(ctx);
+  // Only a report that closes a fire frees a slot: one a GitHub event closed already advanced the chain.
+  if(open) await chainAfter(ctx);
   return new Response('recorded');
 }
 
@@ -1079,9 +1093,12 @@ async function advanceChain(ctx: Ctx, now: Date): Promise<void> {
     if(!removed.ok && removed.status !== 404) console.error(`advanceChain: taking ${chain.label} off #${hit.number} failed: ${failureOf(removed)}`);
   }
   const routines = executorRoutines(config);
-  const inFlight = (await store.unclosedFires(now)).filter(fire => routines.includes(fire.routine)).length;
+  // Every open fire, one logged after the moment of the tick included: a retry of this tick, a webhook's.
+  const inFlight = (await store.unclosedFires(LAST_MOMENT)).filter(fire => routines.includes(fire.routine)).length;
   if(inFlight >= chain.maxInFlight) return;
-  if(await quotaSpent(ctx, now) !== false) return;
+  const spent = await quotaSpent(ctx, now);
+  if(spent === undefined) await quotaUnreadable(ctx, now);
+  if(spent !== false) return;
   const excluded = [run, human, ...humanOnlyClasses].map(label => ` -label:${quoted(label)}`).join('');
   const listed = await github.search(`${queue}${excluded} sort:created-asc`);
   if(!listed.ok) {
@@ -1097,9 +1114,12 @@ async function advanceChain(ctx: Ctx, now: Date): Promise<void> {
   }
 }
 
+/** A moment after every row, as an ISO string compares: the cutoff that lists every open fire. */
+const LAST_MOMENT = new Date('9999-12-31T23:59:59.999Z');
+
 /**
  * Whether the chain may start a queued issue as just read: it still carries the chain label and not
- * the run label, and `decide` would fire it were the run label on it.
+ * the run label, is of no class only a person starts, and `decide` would fire it were the run label on it.
  * @param read - The issue as GitHub answered it
  * @param config - The configuration, with its chain
  * @returns Whether it may
@@ -1107,6 +1127,7 @@ async function advanceChain(ctx: Ctx, now: Date): Promise<void> {
 function startable(read: GithubIssue, config: DispatcherConfig): boolean {
   const {run} = config.labels;
   if(!config.chain || read.pull || !read.labels.includes(config.chain.label) || read.labels.includes(run)) return false;
+  if(read.labels.some(label => config.labels.humanOnlyClasses.includes(label))) return false;
   return decideRead({...read, labels: [...read.labels, run]}, config).fire;
 }
 

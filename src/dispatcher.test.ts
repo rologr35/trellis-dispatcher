@@ -2203,6 +2203,50 @@ describe('the chain', () => {
     expect(order.indexOf('heldForDependency')).toBeLessThan(order.indexOf('search'));
   });
 
+  it('starts no hit whose read shows a class only a person starts', async () => {
+    const issues = {...structuredClone(QUEUE), 8: {...QUEUE[8], labels: ['queued', 'L']}};
+    const h = await chained({github: {issues, searchByQuery: false}});
+    vi.spyOn(h.github, 'search').mockImplementation(async query => ({ok: true, status: 200, data: query.includes('-label') ? [8, 9].map(number => githubIssue({number})) : []}));
+    await h.post('/runs/finish', FINISH_7);
+    expect(writes(h)[0]).toEqual({method: 'addLabel', args: [9, 'autonomy-run']});
+  });
+
+  it('at the quota, comments rather than queues a run label on a class only a person starts', async () => {
+    const h = await chained({quota: {fires: 1, windowHours: 5}, github: {issues: {...structuredClone(QUEUE), 8: {...QUEUE[8], labels: ['autonomy-run', 'L']}}, searchByQuery: true}});
+    await h.send('issues', labeled({issue: 8, labels: ['autonomy-run', 'L']}));
+    expect(h.github.calls.filter(call => call.method !== 'issue' && call.method !== 'comments' && call.method !== 'search' && (call.args[0] as number) === 8)).toEqual([
+      {method: 'removeLabel', args: [8, 'autonomy-run']},
+      {method: 'comment', args: [8, messages(h.config).quotaHold(1, 5)]}
+    ]);
+  });
+
+  it('does not advance again on a finish report whose fire a GitHub event already closed', async () => {
+    const h = await chained();
+    await h.send('issue_comment', comment(TRELLIS_STOP_MARK));
+    await h.post('/runs/finish', FINISH_7);
+    expect(writes(h).filter(call => call.method === 'addLabel')).toEqual([{method: 'addLabel', args: [9, 'autonomy-run']}]);
+  });
+
+  it('counts in flight a fire logged after the moment of the tick', async () => {
+    const h = await chained();
+    await h.store.append({kind: 'finish', issue: 7, routine: 'run-m', outcome: 'pr'});
+    await h.store.append({kind: 'fire', issue: 12, routine: 'run-m', outcome: OUTCOME_FIRED});
+    const row = lastRow(h.store);
+    if(row) row.created_at = new Date(START.getTime() + 60 * MINUTE_MS).toISOString();
+    await h.tick();
+    expect(writes(h)).toEqual([]);
+  });
+
+  it('alerts once a day a quota it cannot count, when only the chain would start a run', async () => {
+    const h = harness({config: {quota: {fires: 1, windowHours: 5}, chain: {label: 'queued'}}, github: {issues: structuredClone(QUEUE), searchByQuery: true}});
+    const store: EventStore = h.store;
+    store.countFires = undefined;
+    await h.tick();
+    await h.tick();
+    expect(h.notifier.sent).toEqual([messages(h.config).quotaUnreadable()]);
+    expect(writes(h)).toEqual([]);
+  });
+
   it('answers a finish even when the advance throws', async () => {
     const h = await chained();
     vi.spyOn(h.github, 'search').mockRejectedValue(new Error('boom'));
