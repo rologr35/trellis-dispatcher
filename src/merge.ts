@@ -40,12 +40,32 @@ export interface MergeCandidate extends MergeReading {
 
 /**
  * What `hooks.merge` answers: merged, or why not. A refusal is alerted and spends its head, unless
- * `then` says otherwise: `wait` for a step short of a merge that is no failure (a branch updated
+ * `next` says otherwise: `wait` for a step short of a merge that is no failure (a branch updated
  * behind its base, whose new head is a new attempt), logged and not alerted, the head spent; `retry`
  * for a failure on the way (no answer, a 5xx), logged and not alerted, the head tried again on the
- * next tick.
+ * next tick. `then` is the deprecated alias of `next`: a key named `then` makes the answer a
+ * thenable, which `unicorn/no-thenable` refuses. With both given, `next` is read (see `mergeNext`).
  */
-export type MergeResult = {ok: true;} | {ok: false; reason: string; then?: 'wait' | 'retry';};
+export type MergeResult = {ok: true;} | {
+  ok: false;
+  reason: string;
+  next?: 'wait' | 'retry';
+  /** @deprecated Use `next`: a `then` key makes the answer a thenable, which `unicorn/no-thenable` refuses. */
+  then?: 'wait' | 'retry';
+};
+
+/**
+ * What follows a refusal of `hooks.merge`: `next`, or `then` (its deprecated alias) when `next` is
+ * absent or `undefined`. A `next` that is present wins even when it differs from `then`, and even when
+ * it is not `wait` or `retry`: it never falls back to `then`. A merge that went through has none.
+ * @param result - The answer of `hooks.merge`
+ * @returns `wait`, `retry`, or undefined when the refusal says nothing that is read
+ */
+export function mergeNext(result: MergeResult): 'wait' | 'retry' | undefined {
+  if(result.ok) return undefined;
+  const next: unknown = result.next ?? result.then;
+  return next === 'wait' || next === 'retry' ? next : undefined;
+}
 
 /** What the pull request alone answers: the issue its branch delivers, or why it is not a candidate. */
 export type PullVerdict = {eligible: true; issue: number;} | {eligible: false; reason: string;};

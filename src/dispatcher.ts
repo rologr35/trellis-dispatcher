@@ -5,7 +5,7 @@ import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
-import {type ChecksState, checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
+import {type ChecksState, checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeNext, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {afterAnswer, alertFailure, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
@@ -168,9 +168,10 @@ export interface DispatcherHooks {
    * The merge of a pull request the core picked, with the consumer's own token and call, pinned to
    * `candidate.pull.headSha`: the core holds no call that merges. Required with `merge` in the
    * configuration, never asked without it. One attempt per head: what it answers, or throws, is
-   * logged and alerted, and that head is not tried again; but a refusal with `then: 'wait'` is logged
-   * unalerted, and one with `then: 'retry'` is logged unalerted and its head tried again on the next
-   * tick (with a store that has `reclaim`; without it, it is alerted as a failure).
+   * logged and alerted, and that head is not tried again; but a refusal with `next: 'wait'` is logged
+   * unalerted, and one with `next: 'retry'` is logged unalerted and its head tried again on the next
+   * tick (with a store that has `reclaim`; without it, it is alerted as a failure). `then` is the
+   * deprecated alias of `next`; with both given, `next` is read.
    */
   merge?(candidate: MergeCandidate, ctx: Ctx): Promise<MergeResult>;
   /**
@@ -239,10 +240,10 @@ export const OUTCOME_AUTO_MERGED = 'auto-merged';
 /** The outcome of a pull request `hooks.merge` did not merge. */
 export const OUTCOME_MERGE_FAILED = 'merge failed';
 
-/** The outcome of a pull request `hooks.merge` took a step short of a merge on, `then: 'wait'`: no alert, its head spent. */
+/** The outcome of a pull request `hooks.merge` took a step short of a merge on, `next: 'wait'` (or its deprecated alias `then`): no alert, its head spent. */
 export const OUTCOME_MERGE_WAITING = 'merge waiting';
 
-/** The outcome of a pull request `hooks.merge` asked to retry, `then: 'retry'`: no alert, its head tried again on the next tick. */
+/** The outcome of a pull request `hooks.merge` asked to retry, `next: 'retry'` (or its deprecated alias `then`): no alert, its head tried again on the next tick. */
 export const OUTCOME_MERGE_DEFERRED = 'merge deferred';
 
 /** The outcome of a held issue whose run label the core put back, or whose unblocking it alerted. */
@@ -1556,8 +1557,9 @@ async function vetoed(candidate: MergeCandidate, ctx: Ctx, hooks: DispatcherHook
 /**
  * Hands a claimed pull request to `hooks.merge`, then logs what it answered: one row per head, which
  * no pass lists again but a `merge deferred` one. A merge and a failure are alerted; a refusal with
- * `then: 'wait'` (`merge waiting`) or `then: 'retry'` (`merge deferred`) is not, unless the store
- * cannot claim a head again (no `reclaim`), when a retry is a failure, as before.
+ * `next: 'wait'` (`merge waiting`) or `next: 'retry'` (`merge deferred`), or the deprecated `then`
+ * for either, is not, unless the store cannot claim a head again (no `reclaim`), when a retry is a
+ * failure, as before.
  * @param candidate - The pull request, its thread and its checks
  * @param issue - The issue its branch delivers
  * @param deliveryId - The claim of its head
@@ -1580,7 +1582,8 @@ async function attemptMerge(candidate: MergeCandidate, issue: number, deliveryId
     return;
   }
   const detail = `#${issue}: ${result.reason}`;
-  const quiet = result.then === 'wait' ? OUTCOME_MERGE_WAITING : result.then === 'retry' && typeof ctx.deps.store.reclaim === 'function' ? OUTCOME_MERGE_DEFERRED : undefined;
+  const next = mergeNext(result);
+  const quiet = next === 'wait' ? OUTCOME_MERGE_WAITING : next === 'retry' && typeof ctx.deps.store.reclaim === 'function' ? OUTCOME_MERGE_DEFERRED : undefined;
   if(quiet !== undefined) {
     await record(deliveryId, {...row, outcome: quiet, detail}, ctx);
     return;

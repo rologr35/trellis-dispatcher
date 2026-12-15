@@ -2,7 +2,7 @@ import {describe, expect, it} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
 import type {CheckRun, GithubComment, WorkflowRun} from './github/api';
 import type {IssueThread} from './holds';
-import {checksState, type MergeReading, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
+import {checksState, type MergeReading, type MergeResult, mergeNext, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
 import {githubIssue, githubPullRequest} from './testing';
 
 const MERGE_INPUT: NonNullable<DispatcherConfigInput['merge']> = {base: 'main', classes: {S: true, M: /^Verdict: satisfied$/m}, checks: ['test']};
@@ -198,5 +198,33 @@ describe('workflowState', () => {
     ['more jobs than one page read', workflow(1), [run('test')], 101, 'failure']
   ])('answers %s', (_name, picked, jobs, total, expected) => {
     expect(workflowState(picked, {total: total ?? jobs.length, runs: jobs}, ['test'])).toBe(expected);
+  });
+});
+
+describe('mergeNext', () => {
+  const refusal = (extra: object): MergeResult => ({ok: false, reason: 'r', ...extra} as MergeResult);
+
+  it('reads next, and then as its deprecated alias', () => {
+    expect(mergeNext(refusal({next: 'wait'}))).toBe('wait');
+    expect(mergeNext(refusal({next: 'retry'}))).toBe('retry');
+    expect(mergeNext(refusal({then: 'wait'}))).toBe('wait');
+    expect(mergeNext(refusal({then: 'retry'}))).toBe('retry');
+  });
+
+  it('reads next when both are given and differ', () => {
+    expect(mergeNext(refusal({next: 'retry', then: 'wait'}))).toBe('retry');
+    expect(mergeNext(refusal({next: 'wait', then: 'retry'}))).toBe('wait');
+  });
+
+  it('falls back to then only when next is absent or undefined', () => {
+    expect(mergeNext(refusal({next: undefined, then: 'wait'}))).toBe('wait');
+    expect(mergeNext(refusal({next: 'bogus', then: 'wait'}))).toBeUndefined();
+  });
+
+  it('answers nothing for a refusal with neither, an unknown value, or a merge', () => {
+    expect(mergeNext(refusal({}))).toBeUndefined();
+    expect(mergeNext(refusal({next: 'bogus'}))).toBeUndefined();
+    expect(mergeNext(refusal({then: 'bogus'}))).toBeUndefined();
+    expect(mergeNext({ok: true, next: 'wait'} as unknown as MergeResult)).toBeUndefined();
   });
 });
