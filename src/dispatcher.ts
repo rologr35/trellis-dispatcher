@@ -45,9 +45,10 @@ export interface Deps {
   pulls?: PullsClient;
   /**
    * The Worker's `ctx.waitUntil`, bound. With it, the alerts of a GitHub delivery go after the answer,
-   * in the order sent, so a notifier that hangs cannot hold the answer past GitHub's 10 s; the
-   * rows of that delivery then carry no `alert failed`, which is only logged. Without it the alerts are
-   * awaited. The cron passes and `/runs/*` always await theirs.
+   * in the order sent, so a notifier that hangs cannot hold the answer for each of them; the rows of
+   * those alerts then carry no `alert failed`, which is only logged. The alerts that keep their result
+   * (a hook's own send, a failed dependency-hold write, an alert sent once under a claim) stay awaited.
+   * Without it all are awaited. The cron passes and `/runs/*` always await theirs.
    */
   waitUntil?: (promise: Promise<unknown>) => void;
 }
