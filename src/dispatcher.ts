@@ -7,7 +7,7 @@ import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type
 import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
 import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
-import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
+import {afterAnswer, alertFailure, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
 import {HOUR_MS, MINUTE_MS} from './time';
 
@@ -43,6 +43,14 @@ export interface Deps {
   github?: GithubClient;
   /** The reads of the merge; by default real ones on `fetch`, from `GITHUB_TOKEN`, built only with `merge` in the configuration. */
   pulls?: PullsClient;
+  /**
+   * The Worker's `ctx.waitUntil`, bound. With it, the alerts of a GitHub delivery go after the answer,
+   * in the order sent, so a notifier that hangs cannot hold the answer for each of them; the rows of
+   * those alerts then carry no `alert failed`, which is only logged. The alerts that keep their result
+   * (a hook's own send, a failed dependency-hold write, an alert sent once under a claim) stay awaited.
+   * Without it all are awaited. The cron passes and `/runs/*` always await theirs.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 /** What a request is handled with, and what every hook receives. */
@@ -53,6 +61,12 @@ export interface Ctx {
   /** Null without a token. */
   github: GithubClient | null;
   notifier: Notifier;
+  /**
+   * Set on the context of a GitHub delivery when `deps.waitUntil` is given: the notifier the core's own
+   * alerts go through, which answers `{ok: true}` before the send. `notifier` stays the real one, so a
+   * hook that reads the result of its own `ctx.notifier.send` reads what the transport answered.
+   */
+  alerts?: Notifier;
   messages: Messages;
 }
 
@@ -243,7 +257,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
   const notifier = options.notifier ?? consoleNotifier;
   const catalogue = messages(config);
   const routes: Readonly<Record<string, (request: Request, ctx: Ctx) => Promise<Response>>> = {
-    '/github': (request, ctx) => handleGithub(request, ctx, hooks),
+    '/github': (request, ctx) => handleGithub(request, ctx.deps.waitUntil ? {...ctx, alerts: afterAnswer(ctx.notifier, ctx.deps.waitUntil)} : ctx, hooks),
     '/runs/finish': (request, ctx) => handleFinish(request, ctx, hooks),
     '/runs/waiting': (request, ctx) => handleWaiting(request, ctx)
   };
@@ -582,7 +596,7 @@ async function sessionComment(subject: Subject, sessionUrl: string | undefined, 
  * @param deliveryId - The claimed delivery
  * @param event - The skip, without its kind
  * @param ctx - The context
- * @param alert - The alert to send first, if any
+ * @param alert - The alert to send first, if any; its failure goes in the row's detail unless the alert is sent after the answer
  * @param subject - What an alert of a failed write names, when the row does not carry it
  * @returns 200 with the reason
  */
@@ -1049,7 +1063,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     const reason = verdict.act === 'human' ? verdict.reason : ctx.messages.personStarts;
     const alert = await notify(ctx, ctx.messages.unblocked({issue}, thread.issue.title, reason));
     if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
-    else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
+    else await failed(alertFailure(alert));
   });
 }
 
@@ -1323,6 +1337,8 @@ async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
 
 /**
  * Sends an alert once per delivery: the claim decides who sends it, and its row says how it went.
+ * Always awaited, even on a delivery whose other alerts go after the answer: the claim is spent, so
+ * a failure only the log knew would lose the alert for good.
  * @param ctx - The context
  * @param deliveryId - The delivery the alert is sent under
  * @param message - The alert
@@ -1330,7 +1346,7 @@ async function invalidToken(ctx: Ctx, now: Date): Promise<void> {
  */
 async function alertOnce(ctx: Ctx, deliveryId: string, message: string): Promise<boolean> {
   if(!await ctx.deps.store.claim(deliveryId)) return false;
-  const alert = await notify(ctx, message);
+  const alert = await notify({...ctx, alerts: undefined}, message);
   await record(deliveryId, {kind: 'skip', outcome: OUTCOME_ALERTED, detail: withNotifyFailure(undefined, alert)}, ctx);
   return true;
 }
@@ -1439,14 +1455,15 @@ async function written(write: () => Promise<void>, what: string, event: Dispatch
 }
 
 /**
- * Sends an alert, logging a failure.
+ * Sends an alert, logging a failure. On a GitHub delivery with `deps.waitUntil` the send happens after
+ * the answer: the result is then `{ok: true}`, and a failure is only logged, so the row keeps no trace of it.
  * @param ctx - The context
  * @param message - The alert
  * @returns How it went
  */
 async function notify(ctx: Ctx, message: string): Promise<NotifyResult> {
-  const result = await ctx.notifier.send(message);
-  if(!result.ok) console.error(`alert failed: ${result.error ?? 'unknown'}`);
+  const result = await (ctx.alerts ?? ctx.notifier).send(message);
+  logFailedAlert(result);
   return result;
 }
 

@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.6.0
+npm install github:rologr35/trellis-dispatcher#v0.6.1
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -36,7 +36,7 @@ Start from [`template/`](template/), the smallest Worker that wires the core. Co
 
 3. Set the variables of `wrangler.jsonc` (below) and the [secrets](#secrets), then `npx wrangler deploy`.
 
-The Worker hands the dispatcher its `deps` on every call: the store (`new D1EventStore(env.DB)`), `fetch`, and the clock. Pass `fetch.bind(globalThis)`, as the template does: a hook that calls `ctx.deps.fetch(…)` calls it as a method of `deps`, and a Worker's unbound global `fetch` then throws "Illegal invocation". The core itself calls it with no `this`.
+The Worker hands the dispatcher its `deps` on every call: the store (`new D1EventStore(env.DB)`), `fetch`, and the clock, and optionally `waitUntil: ctx.waitUntil.bind(ctx)`. Pass `fetch.bind(globalThis)`, as the template does: a hook that calls `ctx.deps.fetch(…)` calls it as a method of `deps`, and a Worker's unbound global `fetch` then throws "Illegal invocation". The core itself calls it with no `this`.
 
 The root, `trellis-dispatcher`, exports every module. Each module also has its own subpath (`trellis-dispatcher/config`, `trellis-dispatcher/dispatcher`, and so on; see `exports` in `package.json`). `trellis-dispatcher/testing` holds the fakes for a suite and is not in the root.
 
@@ -218,7 +218,7 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 
 ## Hooks
 
-`createDispatcher(config, {hooks, notifier})` takes the hooks, every one optional (`DispatcherHooks` in `src/dispatcher.ts`). Each hook receives the `Ctx`: the config, the env, the deps, the GitHub client (null without a token), the notifier and the messages.
+`createDispatcher(config, {hooks, notifier})` takes the hooks, every one optional (`DispatcherHooks` in `src/dispatcher.ts`). Each hook receives the `Ctx`: the config, the env, the deps, the GitHub client (null without a token), the notifier and the messages. With `deps.waitUntil`, the context of a GitHub delivery also carries `alerts`, the notifier the core's own alerts go through after the answer; `notifier` stays the real one.
 
 | Hook | When |
 |---|---|
@@ -259,7 +259,15 @@ const dispatcher = createDispatcher(config, {notifier: telegramFromEnv(env, deps
 
 `telegramFromEnv` answers `consoleNotifier` when neither secret is set, so a Worker without a chat logs its alerts. With one set and not the other, every alert fails as `telegram not configured`, so the mistake shows. `telegramNotifier({token, chatId, fetch})` takes the values directly.
 
-A text over Telegram's 4096 characters is cut, ending with `…`. Each send waits at most `TELEGRAM_TIMEOUT_MS` (5 s). That bounds one alert, not a request: while Telegram hangs, a delivery that sends two alerts or more (a merged pull request whose declared closes fail) can outlast GitHub's 10 s. GitHub then marks it failed, and the Worker may stop partway: the work after the cut is lost, and the delivery's claim stays pending, until the sweep expires it, and a redelivery is answered as a duplicate. A send that fails is not retried: the row of the decision it reported keeps `alert failed: telegram <status> <description>` (or the network error) in its detail, with the bot token replaced by `***`. The token and the chat id are trimmed, so a secret put with a trailing newline still works.
+A text over Telegram's 4096 characters is cut, ending with `…`. Each send waits at most `TELEGRAM_TIMEOUT_MS` (5 s). A send that fails is not retried, and the bot token is replaced by `***` in what is kept.
+
+Where the failure shows depends on `deps.waitUntil`, the Worker's `ctx.waitUntil` bound (`ctx.waitUntil.bind(ctx)`; the template passes it from `fetch`):
+
+- With it, the alerts of a GitHub delivery (`/github`) go after the answer, one after another in the order the core sent them, kept alive by `waitUntil` (Cloudflare gives it up to 30 s). A Telegram that hangs no longer holds the answer for each alert, so the delivery's claim completes and its row is written. A send that fails is only logged (`alert failed: telegram <status> <description>`): the row of a webhook decision no longer keeps it in its detail, since the row is written before the send ends. The alerts of one request go one after another, each at most 5 s with Telegram, so about six alerts that all hang fit in those 30 s; an alert still in flight when the runtime ends the request's background work is lost. These are still awaited, each up to 5 s, because what they send is the result of a row or of the caller, and none of them is ordered with the core's deferred alerts: a hook's own `ctx.notifier.send` (it answers what the transport answered), the alert of a dependency-hold write that failed, and any alert sent once under a claim (the quota unreadable, the refused token, a failed chain label, a failed release, the merge lookups full), whose row keeps `alert failed: …`. A hook that sends two alerts while Telegram hangs can still hold the answer past 10 s.
+- Without it (a test, another runtime), every alert is awaited and the row keeps `alert failed: …` in its detail, as in 0.6.0. A delivery that sends two alerts or more while Telegram hangs can then outlast GitHub's 10 s: GitHub marks it failed, the Worker may stop partway, the claim stays pending until the sweep expires it, and a redelivery is answered as a duplicate.
+- The cron passes and the `/runs/finish` and `/runs/waiting` routes always await their alerts: a cron has no 10 s bound, and `/runs/waiting` answers 502 when its alert fails.
+
+The token and the chat id are trimmed, so a secret put with a trailing newline still works.
 
 ## Your own GitHub events
 
@@ -443,6 +451,14 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.6.1
+
+No new migration.
+
+- With `deps.waitUntil`, the alerts of a GitHub delivery are sent after the answer, in order, so a hung notifier cannot keep the delivery past GitHub's 10 s (see [Alerts to Telegram](#alerts-to-telegram)). The row of a decision whose alert goes after the answer no longer keeps `alert failed: …` in its detail: the failure is logged. The alerts listed there as awaited keep it.
+
+What a 0.6.0 consumer changes: the template passes `waitUntil` already. A Worker of its own adds `waitUntil: ctx.waitUntil.bind(ctx)` to the deps of its `fetch` handler, or keeps awaiting its alerts without it.
 
 ### 0.6.0
 
