@@ -4,10 +4,10 @@ import {labelNames} from './webhook';
 
 /**
  * The few GitHub calls the dispatcher makes, on one repository, behind one fine-grained token
- * (issues read and write, pull requests and metadata read, and checks read for the merge's reads).
+ * (issues read and write, pull requests and metadata read, and, for the merge's reads, checks read or, with `merge.workflow`, actions read).
  * Every call answers a typed result and never throws, so a GitHub that is down or a token that lost
  * a permission is a logged detail and not a 500 of the Worker. `GithubApi` reads and writes issues;
- * `GithubPulls` only reads pull requests and their check runs, for the merge a consumer's hook makes.
+ * `GithubPulls` only reads pull requests, their check runs and their workflow runs, for the merge a consumer's hook makes.
  * No call merges, updates a branch, writes a variable or talks GraphQL, and the one function that
  * makes a call stays private to this module: the core cannot merge, by construction.
  */
@@ -135,6 +135,44 @@ interface CheckRunPayload {
   conclusion?: unknown;
 }
 
+interface WorkflowRunsPayload {
+  total_count?: unknown;
+  workflow_runs?: unknown;
+}
+
+interface WorkflowRunPayload {
+  id?: unknown;
+  name?: unknown;
+  event?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+  created_at?: unknown;
+}
+
+interface WorkflowJobsPayload {
+  total_count?: unknown;
+  jobs?: unknown;
+}
+
+/** One run of a workflow on a commit, as the merge reads it; `conclusion` is empty while it runs. */
+export interface WorkflowRun {
+  id: number;
+  /** The workflow's name. */
+  name: string;
+  /** What started it: `pull_request`, `push`… */
+  event: string;
+  status: string;
+  conclusion: string;
+  /** ISO 8601, empty when the API did not say. */
+  createdAt: string;
+}
+
+/** The workflow runs of a commit, as one page read them, and how many GitHub says there are. */
+export interface WorkflowRuns {
+  total: number;
+  runs: WorkflowRun[];
+}
+
 /** An open pull request as the merge reads it. */
 export interface GithubPullRequest {
   number: number;
@@ -179,8 +217,11 @@ interface Caller {
  */
 export type GithubClient = Pick<GithubApi, 'issue' | 'comments' | 'close' | 'comment' | 'addLabel' | 'removeLabel' | 'search'>;
 
-/** The reads of the merge, as a type a fake can implement, as `GithubClient` is for `GithubApi`. */
-export type PullsClient = Pick<GithubPulls, 'openPullRequests' | 'checkRuns'>;
+/**
+ * The reads of the merge, as a type a fake can implement, as `GithubClient` is for `GithubApi`. The
+ * workflow reads are optional, so a fake written before them still compiles; `merge.workflow` needs them.
+ */
+export type PullsClient = Pick<GithubPulls, 'openPullRequests' | 'checkRuns'> & Partial<Pick<GithubPulls, 'workflowRuns' | 'workflowJobs'>>;
 
 /** The client of the calls the dispatcher makes on GitHub, all of them on one repository. */
 export class GithubApi {
@@ -309,7 +350,7 @@ export class GithubApi {
 
 }
 
-/** The reads of the merge: the open pull requests of a base, and the check runs of a commit. Never a write. */
+/** The reads of the merge: the open pull requests of a base, the check runs of a commit, and its workflow runs and their jobs. Never a write. */
 export class GithubPulls {
 
   readonly #caller: Caller;
@@ -343,6 +384,32 @@ export class GithubPulls {
     return call(this.#caller, `/repos/${this.#caller.repository}/commits/${encodeURIComponent(sha)}/check-runs?per_page=${PAGE}`, {}, (payload) => {
       const {total_count: total, check_runs: runs} = (payload ?? {}) as CheckRunsPayload;
       return {total: typeof total === 'number' ? total : 0, runs: listOf(runs).map(each => readCheckRun(each))};
+    });
+  }
+
+  /**
+   * The workflow runs of a commit, one page of a hundred, with the total GitHub counts. Needs the
+   * token's actions read.
+   * @param sha - The commit
+   * @returns The runs
+   */
+  async workflowRuns(sha: string): Promise<GithubResult<WorkflowRuns>> {
+    return call(this.#caller, `/repos/${this.#caller.repository}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=${PAGE}`, {}, (payload) => {
+      const {total_count: total, workflow_runs: runs} = (payload ?? {}) as WorkflowRunsPayload;
+      return {total: typeof total === 'number' ? total : 0, runs: listOf(runs).map(each => readWorkflowRun(each))};
+    });
+  }
+
+  /**
+   * The jobs of a workflow run, one page of a hundred, each read as a check run of its name, with
+   * the total GitHub counts.
+   * @param run - The run's id
+   * @returns The jobs
+   */
+  async workflowJobs(run: number): Promise<GithubResult<CheckRuns>> {
+    return call(this.#caller, `/repos/${this.#caller.repository}/actions/runs/${run}/jobs?per_page=${PAGE}`, {}, (payload) => {
+      const {total_count: total, jobs} = (payload ?? {}) as WorkflowJobsPayload;
+      return {total: typeof total === 'number' ? total : 0, runs: listOf(jobs).map(each => readCheckRun(each))};
     });
   }
 
@@ -506,4 +573,14 @@ function readPullRequest(payload: unknown, repository: string): GithubPullReques
 function readCheckRun(payload: unknown): CheckRun {
   const {name, status, conclusion} = (payload ?? {}) as CheckRunPayload;
   return {name: stringOf(name), status: stringOf(status), conclusion: stringOf(conclusion)};
+}
+
+/**
+ * A workflow run as the API answered it.
+ * @param payload - The run
+ * @returns The run
+ */
+function readWorkflowRun(payload: unknown): WorkflowRun {
+  const {id, name, event, status, conclusion, created_at: createdAt} = (payload ?? {}) as WorkflowRunPayload;
+  return {id: typeof id === 'number' ? id : 0, name: stringOf(name), event: stringOf(event), status: stringOf(status), conclusion: stringOf(conclusion), createdAt: stringOf(createdAt)};
 }

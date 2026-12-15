@@ -1,11 +1,11 @@
-import {type DispatcherConfig, isRoutineName, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
+import {type DispatcherConfig, isRoutineName, type MergeConfig, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
 import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, HOLD_QUOTA, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
-import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
+import {type ChecksState, checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {afterAnswer, alertFailure, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
@@ -133,8 +133,12 @@ export interface DispatcherHooks {
   retryMandate?(fire: RejectedFire, ctx: Ctx): Promise<string | null | undefined>;
   /** A started fire with no close past `timings.unclosedAfterHours`: true takes it, and the core marks it with no alert. */
   onUnclosed?(fire: UnclosedFire, ctx: Ctx): Promise<boolean>;
-  /** The consumer's own passes of a cron tick, run after the core's, in this order. */
-  passes?: readonly Pass[];
+  /**
+   * The consumer's own passes of a cron tick, run after the core's, in this order. A `MovablePass`
+   * named among them runs that core pass there instead of at its own place; one the configuration
+   * does not run is passed over.
+   */
+  passes?: readonly (Pass | MovablePass)[];
   /**
    * A pull request delivery `parsePullRequestState` reads (`opened`, `reopened`, `edited`, `closed`),
    * redeliveries included, after the core.
@@ -164,7 +168,9 @@ export interface DispatcherHooks {
    * The merge of a pull request the core picked, with the consumer's own token and call, pinned to
    * `candidate.pull.headSha`: the core holds no call that merges. Required with `merge` in the
    * configuration, never asked without it. One attempt per head: what it answers, or throws, is
-   * logged and alerted, and that head is not tried again.
+   * logged and alerted, and that head is not tried again; but a refusal with `then: 'wait'` is logged
+   * unalerted, and one with `then: 'retry'` is logged unalerted and its head tried again on the next
+   * tick (with a store that has `reclaim`; without it, it is alerted as a failure).
    */
   merge?(candidate: MergeCandidate, ctx: Ctx): Promise<MergeResult>;
 }
@@ -174,6 +180,12 @@ export interface Pass {
   name: string;
   run(ctx: Ctx, now: Date): Promise<void>;
 }
+
+/** The core passes `hooks.passes` may place among its own: the two optional ones, which read GitHub the most. */
+export type MovablePass = 'advanceChain' | 'mergeReady';
+
+/** The names of the movable passes, as `hooks.passes` gives them. */
+const MOVABLE_PASSES: readonly MovablePass[] = ['advanceChain', 'mergeReady'];
 
 /** The dispatcher a Worker exports. */
 export interface Dispatcher {
@@ -202,6 +214,12 @@ export const OUTCOME_AUTO_MERGED = 'auto-merged';
 
 /** The outcome of a pull request `hooks.merge` did not merge. */
 export const OUTCOME_MERGE_FAILED = 'merge failed';
+
+/** The outcome of a pull request `hooks.merge` took a step short of a merge on, `then: 'wait'`: no alert, its head spent. */
+export const OUTCOME_MERGE_WAITING = 'merge waiting';
+
+/** The outcome of a pull request `hooks.merge` asked to retry, `then: 'retry'`: no alert, its head tried again on the next tick. */
+export const OUTCOME_MERGE_DEFERRED = 'merge deferred';
 
 /** The outcome of a held issue whose run label the core put back, or whose unblocking it alerted. */
 export const OUTCOME_UNBLOCKED = 'unblocked';
@@ -266,15 +284,23 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     const github = deps.github ?? (token === null ? null : new GithubApi(token, deps.fetch, {repository: config.repository, userAgent: USER_AGENT}));
     return {config, env, deps, github, notifier, messages: catalogue};
   };
+  const movable: Readonly<Record<MovablePass, Pass | null>> = {
+    advanceChain: config.chain ? {name: 'advanceChain', run: advanceChain} : null,
+    mergeReady: config.merge ? {name: 'mergeReady', run: (ctx, now) => mergeReady(ctx, now, hooks)} : null
+  };
+  const placed = (hooks.passes ?? []).filter(each => typeof each === 'string');
+  for(const [at, name] of placed.entries()) {
+    if(!MOVABLE_PASSES.includes(name)) throw new Error(`hooks.passes names ${String(name)}, which is no core pass it may place: ${MOVABLE_PASSES.join(', ')}`);
+    if(placed.indexOf(name) !== at) throw new Error(`hooks.passes names ${name} twice`);
+  }
   const passes: readonly Pass[] = [
     {name: 'expireStalePending', run: expireStalePending},
     {name: 'sweepUnclosed', run: (ctx, now) => sweepUnclosed(ctx, now, hooks)},
     {name: 'retryRejected', run: (ctx, now) => retryRejected(ctx, now, hooks)},
     {name: 'retryDeclaredCloses', run: retryDeclaredCloses},
     {name: 'labelUnblocked', run: labelUnblocked},
-    ...config.chain ? [{name: 'advanceChain', run: advanceChain}] : [],
-    ...config.merge ? [{name: 'mergeReady', run: (ctx: Ctx, now: Date) => mergeReady(ctx, now, hooks)}] : [],
-    ...hooks.passes ?? []
+    ...[...MOVABLE_PASSES.filter(name => !placed.includes(name)).map(name => movable[name]), ...(hooks.passes ?? []).map(each => typeof each === 'string' ? movable[each] : each)]
+      .filter((each): each is Pass => each !== null)
   ];
   return {
     async fetch(request, env, deps) {
@@ -1183,11 +1209,12 @@ function quoted(label: string): string {
 
 /**
  * The merge of a ready pull request: the open pull requests into `merge.base`, oldest first, that
- * `pullVerdict` accepts, a head already attempted passed over before any read; for each of at most
- * `MERGE_CANDIDATES`, the check runs of its head, then, when they are green, the thread of its
- * issue. The first that `mergeVerdict` accepts and `hooks.mergeVeto` lets go is claimed under its
- * head and handed to `hooks.merge`, and the pass ends: a merge puts every other candidate behind
- * its base. A read GitHub refused for the token ends the pass with the alert of the token.
+ * `pullVerdict` accepts, a head already attempted passed over before any read (but one `hooks.merge`
+ * asked to retry); for each of at most `merge.candidates` (`MERGE_CANDIDATES` by default), the
+ * checks of its head (`checksOf`), then, when they are green, the thread of its issue. The first
+ * that `mergeVerdict` accepts and `hooks.mergeVeto` lets go is claimed under its head, or claimed
+ * again for a retry, and handed to `hooks.merge`, and the pass ends: a merge puts every other
+ * candidate behind its base. A read GitHub refused for the token ends the pass with the alert of the token.
  * @param ctx - The context
  * @param now - The tick's moment
  * @param hooks - The hooks, `merge` among them
@@ -1218,8 +1245,9 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
   const held = () => heldIssues ??= deps.store.heldForDependency();
   let read = 0;
   let lookups = 0;
+  const limit = merge.candidates ?? MERGE_CANDIDATES;
   for(const pull of listed.data ?? []) {
-    if(read >= MERGE_CANDIDATES) return;
+    if(read >= limit) return;
     const listedVerdict = pullVerdict(pull, config);
     if(!listedVerdict.eligible) continue;
     if(lookups >= MERGE_LOOKUPS) {
@@ -1229,14 +1257,16 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
     }
     const deliveryId = `${MERGE_DELIVERY_PREFIX}${pull.number}:${pull.headSha}`;
     lookups++;
-    if(await deps.store.outcomeOf(deliveryId) !== undefined) continue;
+    // A head `hooks.merge` asked to retry is read again as one never tried.
+    const tried = (await deps.store.outcomeOf(deliveryId))?.outcome;
+    if(tried !== undefined && tried !== OUTCOME_MERGE_DEFERRED) continue;
     read++;
-    const runs = await pulls.checkRuns(pull.headSha);
-    if(!runs.ok) {
-      if(await refused(runs, `reading the checks of pr #${pull.number}`)) return;
+    const reading = await checksOf(pulls, pull.headSha, merge);
+    if(!reading.ok) {
+      if(await refused(reading.failed, `reading the checks of pr #${pull.number}`)) return;
       continue;
     }
-    const checks = checksState(runs.data ?? {total: 0, runs: []}, merge.checks);
+    const {checks} = reading;
     if(checks !== 'success') continue;
     const thread = await readThread(github, listedVerdict.issue);
     if(!thread.ok) {
@@ -1247,10 +1277,40 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
     const verdict = mergeVerdict({pull, thread: thread.thread, checks}, config);
     if(!verdict.eligible || (await held()).includes(listedVerdict.issue)) continue;
     const candidate: MergeCandidate = {pull, thread: thread.thread, checks, issueClass: verdict.issueClass};
-    if(await vetoed(candidate, ctx, hooks) || !await deps.store.claim(deliveryId)) continue;
+    if(await vetoed(candidate, ctx, hooks)) continue;
+    const claimed = tried === undefined ? await deps.store.claim(deliveryId) : await deps.store.reclaim?.(deliveryId, OUTCOME_MERGE_DEFERRED) ?? false;
+    if(!claimed) continue;
     await attemptMerge(candidate, listedVerdict.issue, deliveryId, ctx, hooks.merge);
     return;
   }
+}
+
+/**
+ * The checks of a head as the merge reads them: its check runs, or with `merge.workflow` the jobs of
+ * the run of that workflow `workflowRun` picks. A client without the workflow reads reads them as
+ * `missing`, and says so.
+ * @param pulls - The reads of the merge
+ * @param sha - The head
+ * @param merge - The merge, its checks and its workflow
+ * @returns The state, or the read that failed
+ */
+async function checksOf(pulls: PullsClient, sha: string, merge: MergeConfig): Promise<{ok: true; checks: ChecksState;} | {ok: false; failed: GithubResult<unknown>;}> {
+  const {workflow} = merge;
+  if(workflow === undefined) {
+    const runs = await pulls.checkRuns(sha);
+    return runs.ok ? {ok: true, checks: checksState(runs.data ?? {total: 0, runs: []}, merge.checks)} : {ok: false, failed: runs};
+  }
+  if(!pulls.workflowRuns || !pulls.workflowJobs) {
+    console.error(`mergeReady: merge.workflow is ${workflow}, and the reads of the merge have no workflow reads: its checks read as missing`);
+    return {ok: true, checks: 'missing'};
+  }
+  const runs = await pulls.workflowRuns(sha);
+  if(!runs.ok) return {ok: false, failed: runs};
+  const run = workflowRun(runs.data?.runs ?? [], workflow);
+  if(!run) return {ok: true, checks: 'missing'};
+  const jobs = await pulls.workflowJobs(run.id);
+  if(!jobs.ok) return {ok: false, failed: jobs};
+  return {ok: true, checks: workflowState(run, jobs.data ?? {total: 0, runs: []}, merge.checks)};
 }
 
 /**
@@ -1271,8 +1331,10 @@ async function vetoed(candidate: MergeCandidate, ctx: Ctx, hooks: DispatcherHook
 }
 
 /**
- * Hands a claimed pull request to `hooks.merge`, then alerts and logs what it answered: one row per
- * head, which no pass lists again.
+ * Hands a claimed pull request to `hooks.merge`, then logs what it answered: one row per head, which
+ * no pass lists again but a `merge deferred` one. A merge and a failure are alerted; a refusal with
+ * `then: 'wait'` (`merge waiting`) or `then: 'retry'` (`merge deferred`) is not, unless the store
+ * cannot claim a head again (no `reclaim`), when a retry is a failure, as before.
  * @param candidate - The pull request, its thread and its checks
  * @param issue - The issue its branch delivers
  * @param deliveryId - The claim of its head
@@ -1287,10 +1349,21 @@ async function attemptMerge(candidate: MergeCandidate, issue: number, deliveryId
   } catch(err) {
     result = {ok: false, reason: String(err)};
   }
-  const alert = await notify(ctx, result.ok ? ctx.messages.autoMerged(pull.number, issue, pull.title) : ctx.messages.mergeFailed(pull.number, issue, pull.title, result.reason));
-  const detail = result.ok ? `#${issue}` : `#${issue}: ${result.reason}`;
   // No `issue` on the row: a row of an issue ends its wait for a dependency, and a merge is no decision on it.
-  await record(deliveryId, {kind: 'skip', ref: pullRef(pull.number), outcome: result.ok ? OUTCOME_AUTO_MERGED : OUTCOME_MERGE_FAILED, detail: withNotifyFailure(detail, alert)}, ctx);
+  const row = {kind: 'skip', ref: pullRef(pull.number)} as const;
+  if(result.ok) {
+    const alert = await notify(ctx, ctx.messages.autoMerged(pull.number, issue, pull.title));
+    await record(deliveryId, {...row, outcome: OUTCOME_AUTO_MERGED, detail: withNotifyFailure(`#${issue}`, alert)}, ctx);
+    return;
+  }
+  const detail = `#${issue}: ${result.reason}`;
+  const quiet = result.then === 'wait' ? OUTCOME_MERGE_WAITING : result.then === 'retry' && typeof ctx.deps.store.reclaim === 'function' ? OUTCOME_MERGE_DEFERRED : undefined;
+  if(quiet !== undefined) {
+    await record(deliveryId, {...row, outcome: quiet, detail}, ctx);
+    return;
+  }
+  const alert = await notify(ctx, ctx.messages.mergeFailed(pull.number, issue, pull.title, result.reason));
+  await record(deliveryId, {...row, outcome: OUTCOME_MERGE_FAILED, detail: withNotifyFailure(detail, alert)}, ctx);
 }
 
 /**

@@ -1,5 +1,6 @@
 import type {Locale} from './vocabulary';
 import {HOUR_MS, MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
+import {MERGE_LOOKUPS} from './merge';
 
 /**
  * What a consumer tells the dispatcher about its project: every label, routine, pattern and time
@@ -99,8 +100,19 @@ export interface MergeConfig {
   base: string;
   /** Each class whose pull requests may be merged, with the mark the pull request body must match, or null for none. */
   classes: Readonly<Record<string, RegExp | null>>;
-  /** The check runs that must be on the head and successful; never empty, so a check not yet created is never read as green. */
+  /**
+   * The check runs that must be on the head and successful, or with `workflow` the jobs of its run;
+   * never empty, so a check not yet created is never read as green.
+   */
   checks: readonly string[];
+  /** The logins whose assignment is a run's claim: an issue assigned only to them reads as unassigned. Absent, any assignee refuses it. */
+  claimedBy?: readonly string[];
+  /** A workflow whose latest run on the head, read through Actions, carries the jobs of `checks`. Absent, `checks` are check runs. */
+  workflow?: string;
+  /** A label the pull request must carry, checked before any read. Absent, none is needed. */
+  label?: string;
+  /** How many pull requests one tick reads whole at most, up to `MERGE_LOOKUPS`. Absent, `MERGE_CANDIDATES`. */
+  candidates?: number;
 }
 
 /** At most `fires` fires of the routines of `routines.executor` in any `windowHours`. */
@@ -149,7 +161,15 @@ export interface DispatcherConfigInput {
   /** A pattern, or its source, read as `amendmentHeading` is. */
   noGates?: RegExp | string;
   /** Each class maps to `true` or to its mark, a pattern or its source read as `amendmentHeading` is. */
-  merge?: {base: string; classes: Readonly<Record<string, true | RegExp | string>>; checks: readonly string[];};
+  merge?: {
+    base: string;
+    classes: Readonly<Record<string, true | RegExp | string>>;
+    checks: readonly string[];
+    claimedBy?: readonly string[];
+    workflow?: string;
+    label?: string;
+    candidates?: number;
+  };
   quota?: QuotaConfig;
   /** `maxInFlight` is 1 by default. */
   chain?: {label: string; maxInFlight?: number;};
@@ -218,7 +238,7 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
   marks: ['stop'],
   pullRequest: ['issueBranch', 'closeOn', 'closeDeclared'],
   'pullRequest.closeOn': ['opened', 'label'],
-  merge: ['base', 'classes', 'checks'],
+  merge: ['base', 'classes', 'checks', 'claimedBy', 'workflow', 'label', 'candidates'],
   quota: ['fires', 'windowHours'],
   chain: ['label', 'maxInFlight'],
   timings: Object.keys(DEFAULTS.timings)
@@ -481,8 +501,14 @@ function mergeOf(value: unknown, labels: Record<string, unknown>, invalid: strin
     }
   }
   if(!labelList(value.checks) || value.checks.length === 0) invalid.push('merge.checks');
+  if(value.claimedBy !== undefined && (!labelList(value.claimedBy) || value.claimedBy.length === 0)) invalid.push('merge.claimedBy');
+  for(const key of ['workflow', 'label'] as const) {
+    if(value[key] !== undefined && !nonEmpty(value[key])) invalid.push(`merge.${key}`);
+  }
+  if(value.candidates !== undefined && (!wholePositive(value.candidates) || value.candidates > MERGE_LOOKUPS)) invalid.push('merge.candidates');
   if(invalid.length > before) return undefined;
-  return {base: value.base as string, classes, checks: value.checks as readonly string[]};
+  const optional = Object.fromEntries((['claimedBy', 'workflow', 'label', 'candidates'] as const).filter(key => value[key] !== undefined).map(key => [key, value[key]]));
+  return {base: value.base as string, classes, checks: value.checks as readonly string[], ...optional};
 }
 
 /**

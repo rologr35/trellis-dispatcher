@@ -1,5 +1,5 @@
 import {byEventOrder, CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, eventOrderOf, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
-import type {CheckRuns, GithubClient, GithubComment, GithubIssue, GithubPullRequest, GithubResult, PullsClient} from '../github/api';
+import type {CheckRuns, GithubClient, GithubComment, GithubIssue, GithubPullRequest, GithubResult, PullsClient, WorkflowRuns} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
 
@@ -167,6 +167,14 @@ export class MemoryEventStore implements EventStore {
     return this.rows.filter(row => row.kind === 'fire' && row.outcome === OUTCOME_FIRED && routines.includes(row.routine ?? '') && row.created_at > limit).length;
   }
 
+  async reclaim(deliveryId: string, outcome: string): Promise<boolean> {
+    const row = this.rows.find(each => each.delivery_id === deliveryId && each.outcome === outcome);
+    if(!row) return false;
+    row.outcome = OUTCOME_PENDING;
+    row.created_at = this.#stamp();
+    return true;
+  }
+
   #latestWait(issue: number): EventRow | undefined {
     return this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(byRowOrder).at(-1);
   }
@@ -267,6 +275,10 @@ export interface FakeGithubData {
   pullRequests?: Partial<GithubPullRequest>[];
   /** The check runs of each head, by its sha; a head it does not hold has none. */
   checkRuns?: Record<string, CheckRuns>;
+  /** The workflow runs of each head, by its sha; a head it does not hold has none. */
+  workflowRuns?: Record<string, WorkflowRuns>;
+  /** The jobs of each workflow run, by its id; a run it does not hold has none. */
+  workflowJobs?: Record<number, CheckRuns>;
   /** Methods that fail, with the status they fail with. */
   failing?: Partial<Record<FakeMethod, FakeFailure>>;
 }
@@ -387,6 +399,14 @@ export class FakeGithub implements GithubClient, PullsClient {
 
   async checkRuns(sha: string): Promise<GithubResult<CheckRuns>> {
     return this.#answer('checkRuns', [sha], () => this.#data.checkRuns?.[sha] ?? {total: 0, runs: []});
+  }
+
+  async workflowRuns(sha: string): Promise<GithubResult<WorkflowRuns>> {
+    return this.#answer('workflowRuns', [sha], () => this.#data.workflowRuns?.[sha] ?? {total: 0, runs: []});
+  }
+
+  async workflowJobs(run: number): Promise<GithubResult<CheckRuns>> {
+    return this.#answer('workflowJobs', [run], () => this.#data.workflowJobs?.[run] ?? {total: 0, runs: []});
   }
 
   /**

@@ -199,9 +199,24 @@ describe('merge', () => {
     ['merge.checks', {...MERGE, checks: []}],
     ['merge.checks', {base: 'main', classes: MERGE.classes}],
     ['merge.checks', {...MERGE, checks: ['test', '']}],
-    ['merge.label', {...MERGE, label: 'agent'}]
+    ['merge.claimedBy', {...MERGE, claimedBy: []}],
+    ['merge.claimedBy', {...MERGE, claimedBy: ['alice', ' ']}],
+    ['merge.claimedBy', {...MERGE, claimedBy: 'alice'}],
+    ['merge.workflow', {...MERGE, workflow: ' '}],
+    ['merge.workflow', {...MERGE, workflow: 7}],
+    ['merge.label', {...MERGE, label: ''}],
+    ['merge.candidates', {...MERGE, candidates: 0}],
+    ['merge.candidates', {...MERGE, candidates: 1.5}],
+    ['merge.candidates', {...MERGE, candidates: 21}],
+    ['merge.candidates', {...MERGE, candidates: '3'}],
+    ['merge.order', {...MERGE, order: 'last'}]
   ])('refuses %s', (key, merge) => {
     expect(readConfig({...REQUIRED, merge})).toEqual({invalid: [key]});
+  });
+
+  it('keeps the claimants, the workflow, the label and the candidates', () => {
+    const {merge} = valid({...REQUIRED, merge: {...MERGE, claimedBy: ['alice'], workflow: 'Check', label: 'agent', candidates: 20}});
+    expect(merge).toEqual({base: 'main', classes: {S: null, M: /^Verdict: satisfied$/}, checks: ['test'], claimedBy: ['alice'], workflow: 'Check', label: 'agent', candidates: 20});
   });
 });
 

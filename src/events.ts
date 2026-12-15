@@ -42,7 +42,10 @@ export const PULL_REF_PREFIX = 'pr#';
  */
 export const HOOK_DELIVERY_PREFIX = 'hook:';
 
-/** The prefix of the claim of a merge, `merge:<pull>:<head sha>`: one attempt per head. */
+/**
+ * The prefix of the claim of a merge, `merge:<pull>:<head sha>`: one attempt per head, but for one
+ * `hooks.merge` asked to retry, which the next tick claims again.
+ */
 export const MERGE_DELIVERY_PREFIX = 'merge:';
 
 /** The daily alert that heads already tried fill the lookups of the merge, `merge-full:<day>`. */
@@ -314,6 +317,16 @@ export interface EventStore {
    * @returns The count
    */
   countFires?(routines: readonly string[], since: Date): Promise<number>;
+  /**
+   * Claims again a delivery whose row carries exactly `outcome`, atomically, as a new pending claim:
+   * its `created_at` restarts, so `expireStalePending` counts the new claim's age. Optional, so a
+   * store of a consumer's own still compiles; without it, a merge `hooks.merge` asks to retry is
+   * alerted as a failure.
+   * @param deliveryId - The delivery
+   * @param outcome - The outcome its row must carry
+   * @returns Whether this call claimed it
+   */
+  reclaim?(deliveryId: string, outcome: string): Promise<boolean>;
 }
 
 /** A row of `events` as D1 answers it. */
@@ -617,5 +630,10 @@ export class D1EventStore implements EventStore {
       WHERE kind = 'fire' AND outcome = '${OUTCOME_FIRED}' AND routine IN (${routines.map(() => '?').join(', ')}) AND created_at > ?`)
       .bind(...routines, since.toISOString()).first<{fires: number;}>();
     return row?.fires ?? 0;
+  }
+
+  async reclaim(deliveryId: string, outcome: string): Promise<boolean> {
+    const result = await this.#db.prepare(`UPDATE events SET outcome = '${OUTCOME_PENDING}', created_at = ${NOW} WHERE delivery_id = ? AND outcome = ?`).bind(deliveryId, outcome).run();
+    return result.meta.changes > 0;
   }
 }
