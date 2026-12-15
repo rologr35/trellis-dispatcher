@@ -1,6 +1,6 @@
 import {type DispatcherConfig, isRoutineName, type MergeConfig, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, HOLD_QUOTA, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, HOLD_QUOTA, OUTCOME_CHAIN_FAILED, OUTCOME_CHAIN_TAKEN, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
@@ -174,9 +174,10 @@ export interface DispatcherHooks {
    */
   merge?(candidate: MergeCandidate, ctx: Ctx): Promise<MergeResult>;
   /**
-   * The chain's queue, in the order to try, read from the consumer's own store: asked on each advance
-   * once a slot is free and the quota allows. Null, or no hook: the core's search of `chain.label`.
-   * One that throws is logged and ends the advance, since the search would start another queue.
+   * The entries the chain tries first, in that order, read from the consumer's own store: asked on
+   * each advance once a slot is free and the quota allows. The core's search of `chain.label`
+   * follows them, so an issue the quota queued is not lost; null is no entries. One that throws is
+   * logged and ends the advance, since the search alone would start another queue.
    * Asked only with `chain` in the configuration.
    */
   chainQueue?(ctx: Ctx, now: Date): Promise<readonly ChainEntry[] | null>;
@@ -466,7 +467,7 @@ async function tookKeptLabel(issue: number, store: EventStore): Promise<boolean>
  * @param deliveryId - The claimed delivery
  * @param ctx - The context
  * @param hooks - The hooks
- * @param options - `chained`: a start of the chain, which asked `hooks.chainBrake`, so `hooks.brake` is not asked
+ * @param options - `chained`: a start of the chain, whose pick asked `hooks.brake` already
  * @returns The answer
  */
 async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks, options: {chained?: boolean;} = {}): Promise<Response> {
@@ -488,7 +489,7 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
     return notReadyAfter(await skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx), fresh, now, ctx, hooks);
   }
   const {issueClass, routine} = fresh;
-  if(issueClass !== decision.issueClass && !options.chained) {
+  if(issueClass !== decision.issueClass) {
     // The brake judged the delivery's class: the one that would fire now is put to it too.
     const rebraked = await hooks.brake?.({...labeled, labels: read.thread.issue.labels, classes: [issueClass]}, ctx) ?? null;
     if(rebraked !== null) return skip(deliveryId, {...subject, issueClass, outcome: rebraked}, ctx);
@@ -502,6 +503,7 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   if(target === null) return skip(deliveryId, {...subject, issueClass, routine, outcome: OUTCOME_NO_TARGET, actor}, ctx, ctx.messages.noTarget(subject, routine));
   const quota = await quotaHold(read.thread, issueClass, {...ctx, github: ctx.github});
   if(quota) return skip(deliveryId, {...subject, issueClass, routine, outcome: quota.outcome, detail: quota.detail, actor}, ctx);
+  await unqueue(read.thread.issue, {...ctx, github: ctx.github});
   const suffix = await hooks.fireSuffix?.(ctx) ?? '';
   return fire({deliveryId, subject, issueClass, routine, target, text: `#${labeled.issue}${suffix}`, actor}, ctx, hooks);
 }
@@ -1151,9 +1153,9 @@ async function chainAfter(ctx: Ctx, hooks: DispatcherHooks): Promise<void> {
 /**
  * The continuous mode: starts the first queued issue the run label would fire, when a slot is free
  * and the quota is not spent. In order: the repair (with `startBy: 'label'`) of an issue an earlier
- * advance left with both labels; the slot and the quota; the queue, `hooks.chainQueue` or the core's
+ * advance left with both labels; the slot and the quota; the queue, `hooks.chainQueue`'s entries then the core's
  * search, oldest first; the pick, each entry read again until one is `startable` (with `'fire'`, one
- * whose executor fire is still open passed over); `hooks.chainBrake` on it; and its start.
+ * whose executor fire is still open, or that `hooks.brake` refuses, passed over); `hooks.chainBrake` on it; and its start.
  * With `startBy: 'label'` the start puts the run label on, then takes the chain label off, so a
  * failure between the two leaves both, never neither, and the run label's own delivery fires it;
  * its row has no `issue`, so it ends no wait for a dependency. With `'fire'`, `startFired`.
@@ -1188,33 +1190,34 @@ async function advanceChain(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promis
   if(spent !== false) return;
   const queue = await chainQueueOf(ctx, now, hooks, github);
   if(!queue) return;
-  for(const entry of queue.entries) {
+  for(const entry of queue) {
     const read = await github.issue(entry.issue);
     if(read.invalidCredential) return invalidToken(ctx, now);
-    if(!read.ok || !read.data || !startable(read.data, config, {listed: queue.listed, release: entry.release})) continue;
-    if(fires && (await store.fireStatus({routines, issue: entry.issue})).open) continue;
+    if(!read.ok || !read.data || !startable(read.data, config, entry)) continue;
+    if(fires && ((await store.fireStatus({routines, issue: entry.issue})).open || await labelBraked(read.data, ctx, hooks))) continue;
     if(await chainBraked(entry.issue, ctx, now, hooks)) return;
     return fires ? startFired(entry, read.data, ctx, github, now, hooks) : startChained(entry.issue, ctx, github, now);
   }
 }
 
 /**
- * The queue of an advance: `hooks.chainQueue`, or when it answers null or is not given, the core's
- * search, oldest first, of `chain.label`, without the human label and the classes only a person
- * starts; with `startBy: 'label'` without the run label, with `'fire'` with it.
+ * The queue of an advance: the entries of `hooks.chainQueue`, then the core's search, oldest first,
+ * of `chain.label`, without the human label and the classes only a person starts (with `startBy:
+ * 'label'` without the run label, with `'fire'` with it), an issue the hook named not listed twice.
+ * A search that fails leaves the hook's entries, if any.
  * @param ctx - The context
  * @param now - The moment of the advance
  * @param hooks - The hooks
  * @param github - The client
- * @returns The entries, and whether the search listed them; null when the advance ends
+ * @returns The entries, each with whether the search listed it; null when the advance ends
  */
-async function chainQueueOf(ctx: Ctx, now: Date, hooks: DispatcherHooks, github: GithubClient): Promise<{entries: readonly ChainEntry[]; listed: boolean;} | null> {
+async function chainQueueOf(ctx: Ctx, now: Date, hooks: DispatcherHooks, github: GithubClient): Promise<QueuedEntry[] | null> {
   const {chain, labels} = ctx.config;
   if(!chain) return null;
+  let hooked: QueuedEntry[] = [];
   if(hooks.chainQueue) {
     try {
-      const answered = await hooks.chainQueue(ctx, now);
-      if(answered !== null) return {entries: answered, listed: false};
+      hooked = (await hooks.chainQueue(ctx, now) ?? []).map(entry => ({...entry, listed: false}));
     } catch(err) {
       console.error(`advanceChain: chainQueue threw: ${String(err)}`);
       return null;
@@ -1224,11 +1227,55 @@ async function chainQueueOf(ctx: Ctx, now: Date, hooks: DispatcherHooks, github:
   const excluded = [labels.human, ...labels.humanOnlyClasses].map(label => ` -label:${quoted(label)}`).join('');
   const listed = await github.search(`is:issue is:open label:${quoted(chain.label)}${run}${excluded} sort:created-asc`);
   if(!listed.ok) {
-    if(listed.invalidCredential) await invalidToken(ctx, now);
-    else console.error(`advanceChain: searching the queue failed: ${failureOf(listed)}`);
-    return null;
+    if(listed.invalidCredential) {
+      await invalidToken(ctx, now);
+      return null;
+    }
+    console.error(`advanceChain: searching the queue failed: ${failureOf(listed)}`);
+    return hooked.length > 0 ? hooked : null;
   }
-  return {entries: (listed.data ?? []).map(hit => ({issue: hit.number})), listed: true};
+  const searched = (listed.data ?? []).filter(hit => !hooked.some(entry => entry.issue === hit.number)).map(hit => ({issue: hit.number, listed: true}));
+  return [...hooked, ...searched];
+}
+
+/**
+ * Takes `chain.label` off an issue about to fire, with a chain that starts by firing: its queue is
+ * the issues that carry both labels, so one a person fired by its run label would be fired again
+ * once its run ended. A removal that fails is logged, and the fire goes.
+ * @param issue - The issue as just read
+ * @param ctx - The context, with its client
+ */
+async function unqueue(issue: GithubIssue, ctx: Ctx & {github: GithubClient;}): Promise<void> {
+  const {chain} = ctx.config;
+  if(chain?.startBy !== 'fire' || !issue.labels.includes(chain.label)) return;
+  const removed = await ctx.github.removeLabel(issue.number, chain.label);
+  if(!removed.ok && removed.status !== 404) console.error(`taking ${chain.label} off #${issue.number} before its fire failed: ${failureOf(removed)}`);
+}
+
+/** An entry of an advance's queue, and whether the core's search listed it. */
+interface QueuedEntry extends ChainEntry {
+  listed: boolean;
+}
+
+/**
+ * Whether `hooks.brake` refuses an issue a chain that starts by firing picked, as it would its run
+ * label's delivery: asked at the pick, before any write, so a refused issue keeps its labels and the
+ * next entry is tried. One that throws is logged and counts as a refusal.
+ * @param read - The issue as the pick read it
+ * @param ctx - The context
+ * @param hooks - The hooks
+ * @returns Whether it refuses
+ */
+async function labelBraked(read: GithubIssue, ctx: Ctx, hooks: DispatcherHooks): Promise<boolean> {
+  if(!hooks.brake) return false;
+  try {
+    const reason = await hooks.brake(labeledOf(read, ctx.config), ctx);
+    if(reason === null) return false;
+    console.error(`advanceChain: brake passes over #${read.number}: ${reason}`);
+  } catch(err) {
+    console.error(`advanceChain: brake of #${read.number} threw: ${String(err)}`);
+  }
+  return true;
 }
 
 /**
@@ -1348,9 +1395,10 @@ async function startFired(entry: ChainEntry, read: GithubIssue, ctx: Ctx, github
     current = again.data;
   }
   if(current.labels.includes(label)) {
-    // A 404 is a chain label somebody took off meanwhile: done.
+    // A 404 is a chain label another start took off since the read: that start fires the issue.
     const removed = await github.removeLabel(issue, label);
-    if(!removed.ok && removed.status !== 404) return failed(`${REMOVE_LABEL_CALL} ${failureOf(removed)}`, removed.invalidCredential);
+    if(!removed.ok && removed.status === 404) return void await record(deliveryId, {kind: 'skip', ref: chainRef(issue), outcome: OUTCOME_CHAIN_TAKEN}, ctx);
+    if(!removed.ok) return failed(`${REMOVE_LABEL_CALL} ${failureOf(removed)}`, removed.invalidCredential);
   }
   await runLabel(labeledOf({...current, labels: current.labels.filter(each => each !== label)}, ctx.config), deliveryId, ctx, hooks, {chained: true});
 }

@@ -1,7 +1,8 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
 import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, type MovablePass, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_DEFERRED, OUTCOME_MERGE_FAILED, OUTCOME_MERGE_WAITING, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
-import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type EventStore, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type EventStore, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CHAIN_FAILED, OUTCOME_CHAIN_TAKEN, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import type {LabeledIssue} from './github/webhook';
 import {OUTCOME_UNTRUSTED} from './holds';
 import {MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult} from './merge';
 import {messages} from './messages';
@@ -2539,7 +2540,12 @@ describe('the chain', () => {
       const h = await chained({github: {issues, searchByQuery: true}, hooks: {chainQueue: async () => [{issue: 12}, {issue: 9}]}});
       await h.post('/runs/finish', FINISH_7);
       expect(writes(h)[0]).toEqual({method: 'addLabel', args: [12, 'autonomy-run']});
-      expect(queueSearches(h)).toEqual([]);
+    });
+
+    it('tries the core search after its entries, so an issue the quota queued is not lost', async () => {
+      const h = await chained({hooks: {chainQueue: async () => []}});
+      await h.post('/runs/finish', FINISH_7);
+      expect(writes(h)[0]).toEqual({method: 'addLabel', args: [9, 'autonomy-run']});
     });
 
     it('answering null, falls back to the search', async () => {
@@ -2596,7 +2602,7 @@ describe('the chain', () => {
 
     it('is not asked with an empty queue', async () => {
       const chainBrake = vi.fn(async () => null);
-      const h = await chained({hooks: {chainBrake, chainQueue: async () => []}});
+      const h = await chained({github: {issues: {7: QUEUE[7]}, searchByQuery: true}, hooks: {chainBrake, chainQueue: async () => []}});
       await h.post('/runs/finish', FINISH_7);
       expect(chainBrake).not.toHaveBeenCalled();
     });
@@ -2608,16 +2614,39 @@ describe('the chain', () => {
     const HELD = {7: QUEUE[7], 8: held('2026-12-05T00:00:00Z'), 9: held('2026-12-03T00:00:00Z'), 10: held('2026-12-01T00:00:00Z', {labels: ['queued', 'autonomy-run', 'L']})};
     const fired = (h: Harness) => h.fetch.requests.slice(1);
 
-    it('fires a queued issue that carries the run label through its routine, with no label put, its row under a chain claim, the chain label off, and hooks.brake not asked', async () => {
-      const brake = vi.fn(async () => null);
+    it('fires a queued issue that carries the run label through its routine, with no label put, its row under a chain claim, the chain label off, and hooks.brake asked once', async () => {
+      const brake = vi.fn(async (_labeled: LabeledIssue) => null);
       const h = await chained({chain: FIRE, github: {issues: structuredClone(HELD), searchByQuery: true}, hooks: {brake}});
       await h.post('/runs/finish', FINISH_7);
       expect(fired(h)).toHaveLength(1);
       expect(h.github.calls.filter(call => call.method === 'addLabel')).toEqual([]);
       expect(writes(h)).toEqual([{method: 'removeLabel', args: [9, 'queued']}]);
       expect(h.store.rows.find(row => row.kind === 'fire' && row.issue === 9)).toMatchObject({routine: 'run-m', outcome: OUTCOME_FIRED, delivery_id: `${CHAIN_DELIVERY_PREFIX}9:${START.toISOString()}`});
-      expect(brake).toHaveBeenCalledTimes(1);
+      expect(brake.mock.calls.map(([labeled]) => labeled.issue)).toEqual([7, 9]);
       expect(queueSearches(h).map(call => call.args[0])).toEqual(['is:issue is:open label:"queued" label:"autonomy-run" -label:"human" -label:"L" sort:created-asc']);
+    });
+
+    it('passes over an issue hooks.brake refuses, before any write, and starts the next', async () => {
+      const brake = async (labeled: LabeledIssue) => labeled.issue === 9 ? 'plan not by a trusted author' : null;
+      const h = await chained({chain: FIRE, github: {issues: structuredClone(HELD), searchByQuery: true}, hooks: {brake}});
+      await h.post('/runs/finish', FINISH_7);
+      expect(writes(h)).toEqual([{method: 'removeLabel', args: [8, 'queued']}]);
+      expect(h.store.rows.filter(row => row.kind === 'fire' && row.delivery_id?.startsWith(CHAIN_DELIVERY_PREFIX)).map(row => row.issue)).toEqual([8]);
+    });
+
+    it('fires nothing when the chain label it read is already gone: another start took the issue', async () => {
+      const h = await chained({chain: FIRE, github: {issues: structuredClone(HELD), searchByQuery: true}});
+      vi.spyOn(h.github, 'removeLabel').mockResolvedValueOnce({ok: false, status: 404, error: 'Label does not exist'});
+      await h.post('/runs/finish', FINISH_7);
+      expect(fired(h)).toEqual([]);
+      expect(h.store.rows.find(row => row.delivery_id?.startsWith(`${CHAIN_DELIVERY_PREFIX}9:`))).toMatchObject({kind: 'skip', issue: null, ref: chainRef(9), outcome: OUTCOME_CHAIN_TAKEN});
+      expect(h.notifier.sent.filter(message => message.includes('chain'))).toEqual([]);
+    });
+
+    it('takes the chain label off an issue a person fires by its run label, so the chain does not fire it again', async () => {
+      const h = await chained({chain: {...FIRE, maxInFlight: 2}, github: {issues: structuredClone(HELD), searchByQuery: true}});
+      expect(await (await h.send('issues', labeled({issue: 8, labels: ['queued', 'autonomy-run', 'M']}))).text()).toBe('fired run-m');
+      expect((await h.github.issue(8)).data?.labels).toEqual(['autonomy-run', 'M']);
     });
 
     it('logs the skip of a dependency hold and fires nothing', async () => {
@@ -2642,7 +2671,7 @@ describe('the chain', () => {
       const h = await chained({chain: FIRE, github: {issues, searchByQuery: true}, hooks: {chainQueue: async () => [{issue: 9, release: ['alice']}]}});
       await h.post('/runs/finish', FINISH_7);
       expect(h.github.calls.filter(call => call.method === 'removeAssignees')).toEqual([]);
-      expect(fired(h)).toEqual([]);
+      expect(h.store.rows.filter(row => row.issue === 9)).toEqual([]);
     });
 
     it('records a release that failed as chain failed, alerted, and starts nothing', async () => {
@@ -2659,7 +2688,7 @@ describe('the chain', () => {
       const issues = {...structuredClone(QUEUE), 9: {...QUEUE[9], assigned: true, assignees: ['alice']}};
       const h = await chained({github: {issues, searchByQuery: true}, hooks: {chainQueue: async () => [{issue: 9, release: ['alice']}]}});
       await h.post('/runs/finish', FINISH_7);
-      expect(writes(h)).toEqual([]);
+      expect(writes(h).filter(call => call.args[0] === 9)).toEqual([]);
       expect(h.github.calls.filter(call => call.method === 'removeAssignees')).toEqual([]);
     });
 
