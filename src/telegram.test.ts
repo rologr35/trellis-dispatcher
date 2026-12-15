@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest';
 import {consoleNotifier} from './notifier';
-import {TELEGRAM_TEXT_LIMIT, telegramFromEnv, telegramNotifier} from './telegram';
+import {TELEGRAM_TEXT_LIMIT, TELEGRAM_TIMEOUT_MS, telegramFromEnv, telegramNotifier} from './telegram';
 import {recordingFetch} from './testing';
 
 const TOKEN = '123456:secret-token';
@@ -73,6 +73,30 @@ describe('telegramNotifier', () => {
   it('removes the token from a refusal that echoes it', async () => {
     const fetch = recordingFetch([{path: PATH, status: 401, body: {ok: false, description: `Unauthorized ${TOKEN}`}}]);
     expect(await telegramNotifier({token: TOKEN, chatId: '1', fetch}).send('x')).toEqual({ok: false, error: 'telegram 401 Unauthorized ***'});
+  });
+
+  it('gives up on a Telegram that hangs, after its timeout, never hanging the alert', async () => {
+    const hanging = ((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+    })) as typeof globalThis.fetch;
+    const result = await telegramNotifier({token: TOKEN, chatId: '1', fetch: hanging, timeoutMs: 20}).send('x');
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/^telegram TimeoutError/);
+    expect(TELEGRAM_TIMEOUT_MS).toBe(5000);
+  });
+
+  it('removes the token before it cuts the description, so a token across the cut leaves no part', async () => {
+    const fetch = recordingFetch([{path: PATH, status: 400, body: {ok: false, description: `${'x'.repeat(190)}${TOKEN}`}}]);
+    const result = await telegramNotifier({token: TOKEN, chatId: '1', fetch}).send('x');
+    expect(result.error).toBe(`telegram 400 ${'x'.repeat(190)}***`);
+  });
+
+  it('trims the token and the chat id it is given, so the URL and the redaction use what is sent', async () => {
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if(String(input) !== `https://api.telegram.org${PATH}` || !String(init?.body).includes('"chat_id":"-100"')) return new Response('{}', {status: 404});
+      throw new TypeError(`fetch failed for ${String(input)}`);
+    }) as typeof globalThis.fetch;
+    expect(await telegramNotifier({token: ` ${TOKEN}\n`, chatId: ' -100 ', fetch}).send('x')).toEqual({ok: false, error: 'telegram TypeError: fetch failed for https://api.telegram.org/bot***/sendMessage'});
   });
 
   it.each([['token', {token: ' ', chatId: '1'}], ['chat id', {token: TOKEN, chatId: ''}]])('answers not configured with a blank %s, with no request', async (_name, options) => {

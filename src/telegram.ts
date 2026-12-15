@@ -9,6 +9,12 @@ import {consoleNotifier, type Notifier, type NotifyResult} from './notifier';
 /** The longest text `sendMessage` takes. */
 export const TELEGRAM_TEXT_LIMIT = 4096;
 
+/**
+ * How long a send waits for Telegram before it gives up: an alert is awaited on the webhook, the
+ * finish route and the cron, and GitHub gives a delivery 10 s.
+ */
+export const TELEGRAM_TIMEOUT_MS = 5000;
+
 /** How long the description of a refusal may be in the error. */
 const DESCRIPTION_LENGTH = 200;
 
@@ -18,30 +24,37 @@ export interface TelegramOptions {
   chatId: string;
   /** Called with no `this`, so a Worker's global `fetch` passes as it is. */
   fetch: typeof fetch;
+  /** How long a send waits; `TELEGRAM_TIMEOUT_MS` by default. */
+  timeoutMs?: number;
 }
 
 /**
  * The notifier of a bot and a chat.
- * @param options - The bot token, the chat id and the fetch
+ * @param options - The bot token and the chat id, each trimmed, the fetch and the timeout
  * @returns The notifier; with a blank token or chat id, one that answers `telegram not configured` and sends nothing
  */
 export function telegramNotifier(options: TelegramOptions): Notifier {
-  const {token, chatId} = options;
+  // Trimmed once: a secret put with a newline would send another URL than the one redacted.
+  const token = options.token.trim();
+  const chatId = options.chatId.trim();
   const fetchImpl = options.fetch;
+  const timeoutMs = options.timeoutMs ?? TELEGRAM_TIMEOUT_MS;
   const hidden = (text: string) => (token === '' ? text : text.replaceAll(token, '***'));
   return {
     async send(message: string): Promise<NotifyResult> {
-      if(token.trim() === '' || chatId.trim() === '') return {ok: false, error: 'telegram not configured'};
+      if(token === '' || chatId === '') return {ok: false, error: 'telegram not configured'};
       try {
         // Called with no `this`: a Worker's global fetch throws "Illegal invocation" as a method.
         const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({chat_id: chatId, text: fitted(message), link_preview_options: {is_disabled: true}})
+          body: JSON.stringify({chat_id: chatId, text: fitted(message), link_preview_options: {is_disabled: true}}),
+          signal: AbortSignal.timeout(timeoutMs)
         });
         if(response.ok) return {ok: true};
-        const description = descriptionOf(await response.text()).slice(0, DESCRIPTION_LENGTH);
-        return {ok: false, error: hidden(`telegram ${response.status}${description ? ` ${description}` : ''}`)};
+        // Redacted before the cut, so a token the cut would split leaves no part of itself.
+        const description = cut(hidden(descriptionOf(await response.text())), DESCRIPTION_LENGTH);
+        return {ok: false, error: `telegram ${response.status}${description ? ` ${description}` : ''}`};
       } catch(err) {
         return {ok: false, error: hidden(`telegram ${String(err)}`)};
       }
@@ -71,8 +84,17 @@ export function telegramFromEnv(env: Readonly<Record<string, unknown>>, fetch: t
  * @returns The text to send
  */
 function fitted(text: string): string {
-  if(text.length <= TELEGRAM_TEXT_LIMIT) return text;
-  return `${text.slice(0, TELEGRAM_TEXT_LIMIT - 1).replace(/[\uD800-\uDBFF]$/u, '')}…`;
+  return text.length <= TELEGRAM_TEXT_LIMIT ? text : `${cut(text, TELEGRAM_TEXT_LIMIT - 1)}…`;
+}
+
+/**
+ * A text cut to a length, a high surrogate left at the cut dropped.
+ * @param text - The text
+ * @param length - The longest it may be
+ * @returns The text cut
+ */
+function cut(text: string, length: number): string {
+  return text.length <= length ? text : text.slice(0, length).replace(/[\uD800-\uDBFF]$/u, '');
 }
 
 /**
