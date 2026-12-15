@@ -336,3 +336,33 @@ describe('mergeFailed', () => {
     expect(en.mergeFailed(20, 7, 'feat: x', '405 not mergeable')).toBe(`PR #20 not merged (405 not mergeable): feat: x\nDelivers #7\nA person merges it, or a push tries again\n${PULL_20}`);
   });
 });
+
+describe('quotaHold', () => {
+  it('es', () => {
+    expect(es.quotaHold(3, 5)).toBe('El dispatcher no lanza autonomy-run: se agotó la cuota de 3 arranques en 5 h. Vuelve a poner autonomy-run cuando la ventana se libere.');
+  });
+
+  it('en', () => {
+    expect(en.quotaHold(3, 5)).toBe('The dispatcher does not fire autonomy-run: the quota of 3 fires in 5 h is spent. Put autonomy-run back once the window frees.');
+  });
+});
+
+describe('quotaUnreadable', () => {
+  it('es', () => {
+    expect(es.quotaUnreadable()).toBe('Hay cuota configurada, pero el registro no sabe contar arranques (su store no tiene countFires): no se lanza autonomy-run y la cadena no avanza');
+  });
+
+  it('en', () => {
+    expect(en.quotaUnreadable()).toBe('A quota is configured, but the log cannot count fires (its store has no countFires): autonomy-run fires nothing and the chain does not move');
+  });
+});
+
+describe('chainFailed', () => {
+  it('es', () => {
+    expect(es.chainFailed({issue: 7}, 'addLabel 500 busy')).toBe(`#7: la cadena no pudo poner autonomy-run (addLabel 500 busy); sigue en la cola y se reintenta al terminar una corrida o en el próximo tick\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.chainFailed({issue: 7}, 'addLabel 500 busy')).toBe(`#7: the chain could not put autonomy-run on (addLabel 500 busy); it stays queued, and the next run end or tick tries again\n${URL_7}`);
+  });
+});

@@ -86,6 +86,9 @@ export interface Words {
   mergeFailed(pull: number, reason: string, title: string): string;
   delivers(issue: number): string;
   mergeByHand: string;
+  quotaHold(run: string, fires: number, hours: number): string;
+  quotaUnreadable(run: string): string;
+  chainFailed(run: string, failure: string): string;
 }
 
 /** What a catalogue reads of the configuration. */
@@ -143,6 +146,12 @@ export interface Messages {
   mergeLookupsFull(tried: number): string;
   /** A pull request `hooks.merge` did not merge, with why. */
   mergeFailed(pull: number, issue: number, title: string, reason: string): string;
+  /** The comment of a run held at the quota, with no chain to queue it. */
+  quotaHold(fires: number, hours: number): string;
+  /** A quota the store cannot count, so nothing fires. */
+  quotaUnreadable(): string;
+  /** An issue the chain could not put the run label on. */
+  chainFailed(subject: Subject, failure: string): string;
 }
 
 /**
@@ -218,7 +227,10 @@ export function messages(config: MessageConfig): Messages {
     personStarts: words.personStarts,
     mergeLookupsFull: tried => words.mergeLookupsFull(tried),
     autoMerged: (pull, issue, title) => lines(words.autoMerged(pull, title), words.delivers(issue), pullLink(pull)),
-    mergeFailed: (pull, issue, title, reason) => lines(words.mergeFailed(pull, reason, title), words.delivers(issue), words.mergeByHand, pullLink(pull))
+    mergeFailed: (pull, issue, title, reason) => lines(words.mergeFailed(pull, reason, title), words.delivers(issue), words.mergeByHand, pullLink(pull)),
+    quotaHold: (fires, hours) => words.quotaHold(run, fires, hours),
+    quotaUnreadable: () => words.quotaUnreadable(run),
+    chainFailed: (subject, failure) => lines(`${name(subject)}: ${words.chainFailed(run, failure)}`, link(subject.issue))
   };
 }
 
