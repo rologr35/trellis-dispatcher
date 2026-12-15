@@ -39,7 +39,8 @@ export const REASONS = {
   carries: (label: string) => `carries ${label}`,
   pull: 'a pull request',
   takenOff: (label: string) => `${label} taken off`,
-  reclassed: (routine: string) => `the class it carries now fires ${routine}`
+  reclassed: (routine: string) => `the class it carries now fires ${routine}`,
+  running: (routine: string) => `a fire of ${routine} is open`
 } as const;
 
 /**

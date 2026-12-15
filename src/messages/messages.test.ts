@@ -32,6 +32,12 @@ describe('finish', () => {
     expect(en.finish({issue: 7, routine: 'run-m', outcome: 'noop'})).toBe(`#7 run-m: nothing to write\n${URL_7}`);
     expect(en.finish({routine: 'run-m', outcome: 'error'})).toBe('(no reference) run-m: error');
   });
+
+  it('ends with the text a hook adds, in both locales', () => {
+    const report = {issue: 7, routine: 'run-m', outcome: 'pr', detail: 'PR #9', sessionUrl: 'https://claude.ai/code/s1'};
+    expect(en.finish(report, 'Summary\n- one')).toBe(`#7 run-m: pull request opened\nPR #9\n${URL_7}\nhttps://claude.ai/code/s1\nSummary\n- one`);
+    expect(es.finish(report, 'Resumen')).toBe(`#7 run-m: PR abierta\nPR #9\n${URL_7}\nhttps://claude.ai/code/s1\nResumen`);
+  });
 });
 
 describe('unclosed', () => {

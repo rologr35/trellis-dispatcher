@@ -1,7 +1,7 @@
 import {applyD1Migrations} from 'cloudflare:test';
 import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
-import {byEventOrder, CLOSE_DELIVERY_PREFIX, D1EventStore, eventOrderOf, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, laterThanSql, OUTCOME_CLOSE_FAILED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
+import {byEventOrder, CLOSE_DELIVERY_PREFIX, D1EventStore, eventOrderOf, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, laterThanSql, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
@@ -228,6 +228,22 @@ describe.each(STORES)('%s', (_name, open) => {
       await store.append(fire({outcome: OUTCOME_REJECTED}));
       expect(await store.fireStatus({routines: ['run-m'], issue: 7})).toEqual({closed: false});
     });
+
+    it('counts only the fires started after startedSince, so a younger open fire stands behind a stale one', async () => {
+      await store.append(fire({sessionUrl: 'old'}));
+      await backdate(2 * 60 * MINUTE_MS);
+      const query = {routines: ['run-m'], issue: 7, startedSince: new Date(Date.now() - 60 * MINUTE_MS)};
+      expect(await store.fireStatus(query)).toEqual({closed: false});
+      await store.append(fire({sessionUrl: 'young'}));
+      expect((await store.fireStatus(query)).open).toMatchObject({sessionUrl: 'young'});
+      expect((await store.fireStatus({routines: ['run-m'], issue: 7})).open).toMatchObject({sessionUrl: 'old'});
+    });
+
+    it('leaves out a fire started exactly at startedSince', async () => {
+      await store.append(fire());
+      const [row] = await rows();
+      expect(await store.fireStatus({routines: ['run-m'], issue: 7, startedSince: new Date(row.created_at)})).toEqual({closed: false});
+    });
   });
 
   describe('rejectedFires', () => {
@@ -236,7 +252,27 @@ describe.each(STORES)('%s', (_name, open) => {
       await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
       await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:1`, fire({outcome: OUTCOME_REJECTED, actor: 'alice'}));
       await store.claim(`${RETRY_DELIVERY_PREFIX}${id}1:1`);
-      expect(await store.rejectedFires(EARLIER())).toEqual([{id, issue: 7, issueClass: 'M', routine: 'run-m', fireText: '#7', retries: 1, actor: 'alice'}]);
+      const createdAt = (await rows()).find(row => row.id === id)?.created_at;
+      expect(await store.rejectedFires(EARLIER())).toEqual([{id, issue: 7, issueClass: 'M', routine: 'run-m', fireText: '#7', retries: 1, deferred: 0, createdAt, actor: 'alice'}]);
+    });
+
+    it('keeps listing a fire with a deferred retry past the cutoff, back to deferredCutoff, so a missed last tick does not skip its give-up', async () => {
+      const id = await refused('d-1');
+      await refused('d-2', {issue: 8});
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:1`, fire({outcome: OUTCOME_DEFERRED}));
+      expect((await store.rejectedFires(LATER(), EARLIER())).map(each => [each.id, each.deferred])).toEqual([[id, 1]]);
+      expect(await store.rejectedFires(LATER(), LATER())).toEqual([]);
+      expect(await store.rejectedFires(LATER())).toEqual([]);
+    });
+
+    it('counts the deferred retries among its retries, and a deferred retry hides nothing', async () => {
+      const id = await refused('d-1');
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:1`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:1`, fire({outcome: OUTCOME_DEFERRED}));
+      await store.claim(`${RETRY_DELIVERY_PREFIX}${id}:2`);
+      await store.complete(`${RETRY_DELIVERY_PREFIX}${id}:2`, fire({outcome: OUTCOME_REJECTED}));
+      expect((await store.rejectedFires(EARLIER())).map(each => [each.id, each.retries, each.deferred])).toEqual([[id, 2, 1]]);
     });
 
     it('leaves out an alerted one, a retry row, one with no delivery, one before the cutoff and one followed by a started fire', async () => {

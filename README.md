@@ -9,7 +9,7 @@ The core never merges. See [What the core never does](#what-the-core-never-does)
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.2.0
+npm install github:rologr35/trellis-dispatcher#v0.3.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -61,6 +61,10 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 | `NOT_READY_LABEL` | `labels.notReady` |
 | `LOCALE` | `locale` (`en` or `es`) |
 | `TIME_ZONE` | `timeZone` (IANA) |
+
+`amendmentHeading` says which trusted comments amend a plan: the first line of the comment must match it. Without it, a heading of any level that opens with the amendment word of the locale (`## Amendment …`, `## Enmienda …`) does. A string is read with no flags, so it is case-sensitive; a RegExp keeps its own, and one with `g` or `y` is refused. A project whose older amendments open in bold gives, for example, `/^(?:#{1,6}[ \t]+|\*\*)Amendment\b/i`.
+
+`noGates` says which words of a `Gates:` line name no gate, read as `amendmentHeading` is. Without it, the none words of the locale count (see [Holds](#holds)). A project whose own guard counts only `ninguno` gives `/^ninguno$/i`, so the core never fires a plan that guard holds.
 
 `timings` set the cadence of the scheduled passes:
 
@@ -141,7 +145,7 @@ Before it fires, the core reads the issue and its comments once. When no trusted
 - a trusted `Gates:` line names a gate: `hard gate: <gates>`;
 - the plan has no `Gates:` line: the first not-ready label is put on, and `plan incomplete: 1 item, no Gates line` is logged.
 
-Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding.
+Only text by a trusted author counts: a stop mark, a `Depends on` line or a `Gates:` line by anyone else is ignored. Every `Gates:` line of the body and of the trusted amendments counts, so the hold errs on the side of holding. A `Gates:` line names no gate when it says the none word, read as `trellis issue check` reads it: its reasons in parentheses dropped (`none (no migration)`), then its first sentence (`none. No migration.`), and then one name left, the none word (`none` in `en`; `ninguno`, `ninguna` or `nada` in `es`, a superset of trellis's `ninguno`). `noGates` narrows or replaces the none words: the one name left must match it; the reading of the reasons and the sentences stays. A list (`none, deploy`), an empty value, emphasis (`**none**`) and `none(reason)`, with no space, name a gate.
 
 `hooks.brake` can skip a run before the thread is read, and is asked again when the read shows another class. `hooks.hold` can hold it after the core's holds, and makes its own writes.
 
@@ -166,6 +170,9 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
 1. `expireStalePending`: expires claims older than `timings.pendingAfterMinutes`, so that no hold or retry waits on a Worker that is gone.
 2. `sweepUnclosed`: alerts once for each fire with no close after `timings.unclosedAfterHours`. `hooks.onUnclosed(fire, ctx)` is asked first; when it answers true, the hook has dealt with the fire and the core sends nothing.
 3. `retryRejected`: fires each refused fire again, with the routine of the person who labelled the issue, while the issue still asks for it. After `timings.maxRetries` attempts, it gives up and alerts once.
+   - While the same routine has a fire open on the same issue or ref, started within `timings.unclosedAfterHours`, the retry is withdrawn (`withdrawn`, `a fire of <routine> is open`): it never fires a routine twice on one subject. An older open fire is one `sweepUnclosed` treats as a run that died, and stops nothing; if your runs last longer, raise `timings.unclosedAfterHours`.
+   - `hooks.retryMandate` decides first whether the mandate of a fire still stands; without it, or when it answers undefined, the core reads the issue again and withdraws the retry when the run label would not fire it now.
+   - A refused retry asks `hooks.onFireRefused` and `hooks.deferRefused`, as a first fire does. A detail of `onFireRefused` logs the retry `retried` and ends it, unalerted. `deferRefused` answering true logs the retry `deferred`, unalerted, and spends no attempt; a first fire it defers stays `rejected`, since that is the outcome the pass lists. A deferred fire is retried on every tick, one row each, and a fire deferred at least once is given up, alerted once, on the last tick of `timings.retryWindowHours` if `maxRetries` has not come first. The store keeps listing such a fire for one more window, so a tick that finds it past its own (the last one was missed) gives it up instead of letting it drop. A fire whose ticks are all missed for that second window too (the cron down for a whole window) leaves the list unalerted.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
 5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
 
@@ -182,11 +189,14 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `issueEvent` | An `issues` or `issue_comment` delivery the core did not claim. See [Your own GitHub events](#your-own-github-events). |
 | `brake` | A run label, before the thread is read, and again after it when the issue then carries another class: a reason skips it. |
 | `hold` | A run label, after the core's holds: a reason holds it. |
+| `onNotReady` | A run label skipped because the issue carries a `labels.notReady` label, after its skip is logged, with that label. The core sends no alert of its own. |
 | `fireSuffix` | The text after `#<n>` in a fire. |
-| `onFireRefused` | A refused fire: a detail takes it over, logged as `retried`. |
-| `deferRefused` | Whether a refused fire waits for the retry pass without an alert. |
+| `onFireRefused` | A refused fire, first or retried: a detail takes it over, logged as `retried`. |
+| `deferRefused` | Whether a refused fire waits for the retry pass without an alert; a deferred retry spends no attempt. |
+| `retryMandate` | A refused fire the retry pass is about to send: undefined leaves it to the core's reading against the run label, null fires it with no read, a reason withdraws it. |
 | `onUnclosed` | A fire with no close past `timings.unclosedAfterHours`: true takes it over. |
 | `onPullRequest` | A pull request delivery `parsePullRequestState` reads, after the core, with its state and the delivery. |
+| `onLabelClose` | A pull request labelled `closeOn.label` that closes a fire, with that fire, before the finish alert: a text ends the alert. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
@@ -194,16 +204,17 @@ The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It
 
 ## Your own GitHub events
 
-A Worker that handles GitHub events of its own hands them to `createDispatcher` through three hooks. Each receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`) read the shapes the core reads.
+A Worker that handles GitHub events of its own hands them to `createDispatcher` through four hooks. Each but `otherEvent` receives the delivery as `GithubDelivery`: `{event, id, payload}`, the `X-GitHub-Event`, the `X-GitHub-Delivery` and the parsed body. The parsers of `src/github/webhook.ts` (`parseLabeled`, `parseUnlabeled`, `parseIssueComment`, `parsePullRequestState`, `parsePullRequestLabeled`) read the shapes the core reads.
 
 - `issueEvent(delivery, ctx)`: an `issues` or `issue_comment` delivery the core answered without claiming it. For example: another label than the run label, an issue opened, edited or closed, the run label taken off with no fire to close and no wait to withdraw, a comment created that is no stop mark, a comment edited or deleted, a stop mark by an author whose association `trustedAssociations` does not name, and a stop mark with no fire to close and no wait to withdraw. Read the payload, not the list, to know what it is. Its response is the answer, and null answers 204. It is called after the core. A delivery the core claims while handling it, or finds claimed then, never reaches it; one whose id the core claimed on an earlier delivery can, so your own claim decides (below).
 - `onPullRequest(state, ctx, delivery)`: a pull request delivery that wrote or ended one (`opened`, `reopened`, `edited`, `closed`), the ones `parsePullRequestState` reads, redeliveries included, after the core. No hook sees the other `pull_request` actions.
+- `onLabelClose(fire, labeled, ctx, delivery)`: a `pull_request` `labeled` delivery of `pullRequest.closeOn.label` that closes a fire, called with the fire it closes (its issue, routine and session) after the core claimed the delivery and before it sends the finish alert. A text it answers ends that alert, for example sections of the pull request body, which `delivery.payload` carries; it can write to GitHub itself, for example the session line as a comment on the pull request. It is not called when the core closes nothing (another label, a fork's branch, no open fire, a redelivery) nor for the other closes. One that throws is logged, and the alert goes without its text.
 - `otherEvent(event, payload, ctx)`: an event the core does not read.
 
 The claim keeps one delivery from being decided twice, by the core or by your hook:
 
 - In `issueEvent`, claim `delivery.id` with `ctx.deps.store.claim` before you write, act only when it answers true, and write your row with `ctx.deps.store.complete`. The core can own the id from an earlier delivery of the same event, such as a stop mark redelivered once its fire closed, and then your claim answers false.
-- In `onPullRequest`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
+- In `onPullRequest` and `onLabelClose`, never claim `delivery.id`: the core claims it whenever it closes a fire or declared issues. Claim `` `${HOOK_DELIVERY_PREFIX}${delivery.id}` `` instead. The core never claims a key with that prefix.
 
 A row your hook writes is a row of the log, and the core's passes read it by its fields, not by who wrote it. A `skip` with an `issue` ends a wait for a dependency, as any later row of that issue does. A `fire` that is `rejected` is retried. Complete every claim you take: a claim left pending is expired by the first tick past `timings.pendingAfterMinutes` (never less than `MIN_PENDING_AGE_MINUTES`), as if its Worker had died, and is never taken again.
 
@@ -233,6 +244,28 @@ Two rules of the core are exported, so your own reads of `events` and your own c
 - The ordering of the log: a row is later than another by `created_at`, then by `id` within the same millisecond. In SQL, `laterThanSql('l', 'r')` is the condition that the row aliased `l` comes after the row aliased `r`. In TypeScript, `byEventOrder(a, b)` compares two `EventOrderKey`s (`{id, createdAt}`), oldest first, and `eventOrderOf(row)` reads a row of `events` as one.
 - The reading of a refused token: `refusesToken(response, text)` is true for a 401, and for a 403 that is not a rate limit, an archived repository or a locked issue. It is what sets `invalidCredential` on the core's own calls.
 
+## Dropping your own retry pass
+
+A consumer that kept a retry pass of its own in 0.2.0, or answered `rejectedFires` with an empty list so the core's pass did nothing, moves to the core's pass:
+
+1. Give `hooks.retryMandate` for the routines it fires from its own hooks. Answer undefined for the routines of `routines.executor`, so the core reads the run label for them, and for the rest answer null when the mandate stands or a reason when it is gone (for example, its own label taken off).
+
+   ```ts
+   async retryMandate(fire, ctx) {
+     if(Object.values(ctx.config.routines.executor).includes(fire.routine)) return undefined;
+     if(fire.issue === undefined || !ctx.github) return null;
+     const read = await ctx.github.issue(fire.issue);
+     if(!read.ok || !read.data) return null;
+     return read.data.labels.includes('plan') ? null : 'plan taken off';
+   }
+   ```
+
+2. Keep `onFireRefused` and `deferRefused`: the core now asks them on a retry too, and a deferred retry spends no attempt.
+3. Drop its own check for an open fire: the core withdraws a retry while the same routine has a fire open on the same subject.
+4. Stop overriding `rejectedFires`, and remove its own pass from `hooks.passes`.
+
+A fire its hooks log as `rejected`, with a delivery id and a `fireText`, is retried like the core's own.
+
 ## The log
 
 One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, skip or finish, and per delivery claimed. A delivery is claimed before it is decided, so a redelivery never fires twice. The outcomes the core writes, as `src/index.ts` exports them:
@@ -244,6 +277,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_FIRED` | `fired` |
 | `OUTCOME_REJECTED` | `rejected` |
 | `OUTCOME_RETRIED` | `retried` |
+| `OUTCOME_DEFERRED` | `deferred` |
 | `OUTCOME_EXPIRED` | `expired` |
 | `OUTCOME_CLOSE_FAILED` | `close failed` |
 | `OUTCOME_RELEASING` | `releasing` |
@@ -293,6 +327,23 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.3.0
+
+No new migration.
+
+- `hooks.retryMandate` decides whether the mandate of a refused fire still stands before the core reads the issue against the run label (see [Dropping your own retry pass](#dropping-your-own-retry-pass)).
+- `hooks.onLabelClose` is called when a pull request labelled `closeOn.label` closes a fire, and its text ends the finish alert.
+- `hooks.onNotReady` is called when a run label is skipped for a not-ready label.
+- `amendmentHeading` sets which trusted comments amend a plan, and `noGates` which words of a `Gates:` line name no gate.
+- `OUTCOME_DEFERRED` (`deferred`) is the outcome of a retry `deferRefused` holds.
+
+What changes for a 0.2.0 consumer that gives none of the new hooks and options:
+
+- A retry is withdrawn while the same routine has a fire open on the same issue or ref, started within `timings.unclosedAfterHours`, where 0.2.0 fired it again.
+- A consumer that gives `onFireRefused` or `deferRefused` has them asked on a retry too: a detail ends the retry as `retried`, and a deferred retry spends no attempt.
+- A plan whose `Gates:` line gives a reason or a sentence after the none word (`none (no migration)`, `none. No migration.`) fires where 0.2.0 held it, as `trellis issue check` reads it.
+- An `EventStore` of its own still compiles. To get the deferral bound it answers `deferred` and `createdAt` in `rejectedFires` (`rejectedOf(row, retries, deferred)` reads both) and lists a fire with a deferred retry back to `deferredCutoff`, its second argument, and to get the age bound of the open-fire check it reads `startedSince` in `fireStatus`.
 
 ### 0.2.0
 

@@ -1,9 +1,9 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
-import {branchIssue, classesOf, type LabeledIssue, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
+import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
@@ -87,14 +87,32 @@ export interface DispatcherHooks {
    * can still stop it. A brake that limits runs counts the fires of the log, not its own answers.
    */
   brake?(labeled: LabeledIssue, ctx: Ctx): Promise<string | null>;
+  /**
+   * A run label skipped because the issue carries a `labels.notReady` label, after its skip is
+   * logged, with the issue (its labels as the delivery or the read that found the label says) and
+   * the first not-ready label it carries. The core sends no alert of its own. Never asked by a retry.
+   */
+  onNotReady?(labeled: LabeledIssue, label: string, ctx: Ctx): Promise<void>;
   /** A reason to hold a run label, asked after the core's holds. It makes its own writes. */
   hold?(thread: IssueThread, ctx: Ctx): Promise<string | null>;
   /** What follows `#<n>` in the text of a fire. */
   fireSuffix?(ctx: Ctx): Promise<string>;
-  /** Takes over a refused fire: a detail logs it as `retried`, unalerted; null leaves it to the core. */
+  /**
+   * Takes over a refused fire, a first fire or a retry: a detail logs it as `retried`, unalerted,
+   * and the retry pass lists it no more; null leaves it to the core.
+   */
   onFireRefused?(subject: Subject, routine: string, status: number, ctx: Ctx): Promise<string | null>;
-  /** Whether a refused fire waits for the retry pass unalerted, answered 200. */
+  /**
+   * Whether a refused fire waits for the retry pass unalerted: a first fire is answered 200; a retry
+   * is logged `deferred` and spends no attempt, until the last tick of its window gives it up.
+   */
   deferRefused?(status: number, ctx: Ctx): Promise<boolean>;
+  /**
+   * The mandate of a refused fire the retry pass is about to send again: undefined leaves it to the
+   * core, which reads the issue against the run label; null says it stands, and the retry fires with
+   * no read; a reason withdraws it, logged `withdrawn` as the core's own withdrawal.
+   */
+  retryMandate?(fire: RejectedFire, ctx: Ctx): Promise<string | null | undefined>;
   /** A started fire with no close past `timings.unclosedAfterHours`: true takes it, and the core marks it with no alert. */
   onUnclosed?(fire: UnclosedFire, ctx: Ctx): Promise<boolean>;
   /** The consumer's own passes of a cron tick, run after the core's, in this order. */
@@ -106,6 +124,13 @@ export interface DispatcherHooks {
    * that acts once per delivery claims `HOOK_DELIVERY_PREFIX + delivery.id` instead.
    */
   onPullRequest?(state: PullRequestState, ctx: Ctx, delivery: GithubDelivery): Promise<void>;
+  /**
+   * A `pull_request` `labeled` delivery of `pullRequest.closeOn.label` that closes a fire, with that
+   * fire, after the core claimed `delivery.id` and before it sends the finish alert: a text ends the
+   * alert. Not asked for a delivery that closes nothing, nor for the other closes. A hook that throws
+   * is logged, and the alert goes without its text. It never claims `delivery.id`, which the core holds.
+   */
+  onLabelClose?(fire: UnclosedFire, labeled: LabeledPullRequest, ctx: Ctx, delivery: GithubDelivery): Promise<string | null>;
   /**
    * A run's report, after the core logged it, with the body as sent, but for one key: a `session_url`
    * off the cloud session host is blanked to undefined, and one the run did not send stays absent.
@@ -170,7 +195,7 @@ const COMMENT_DETAIL_LENGTH = 200;
 const FINISH_DETAIL_LENGTH = 2000;
 
 /** What a label asks for: the routine to fire, or why nothing fires. */
-type Decision = {fire: true; issueClass: string; routine: string;} | {fire: false; reason: string; issueClass?: string;};
+type Decision = {fire: true; issueClass: string; routine: string;} | {fire: false; reason: string; issueClass?: string; notReady?: string;};
 
 /** A claimed delivery's fire. */
 interface Dispatch {
@@ -206,7 +231,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
   const passes: readonly Pass[] = [
     {name: 'expireStalePending', run: expireStalePending},
     {name: 'sweepUnclosed', run: (ctx, now) => sweepUnclosed(ctx, now, hooks)},
-    {name: 'retryRejected', run: retryRejected},
+    {name: 'retryRejected', run: (ctx, now) => retryRejected(ctx, now, hooks)},
     {name: 'retryDeclaredCloses', run: retryDeclaredCloses},
     {name: 'labelUnblocked', run: labelUnblocked},
     ...hooks.passes ?? []
@@ -243,7 +268,7 @@ export function decide(labeled: LabeledIssue, config: DispatcherConfig): Decisio
   if(!labeled.open) return {fire: false, reason: REASONS.closed};
   if(labeled.assigned) return {fire: false, reason: REASONS.assigned};
   const notReady = notReadyLabel(labeled.labels, config);
-  if(notReady) return {fire: false, reason: REASONS.carries(notReady)};
+  if(notReady) return {fire: false, reason: REASONS.carries(notReady), notReady};
   if(labeled.classes.length !== 1) {
     return {fire: false, issueClass: labeled.classes.join(',') || undefined, reason: labeled.classes.length === 0 ? REASONS.noClass : REASONS.manyClasses};
   }
@@ -345,7 +370,7 @@ async function tookKeptLabel(issue: number, store: EventStore): Promise<boolean>
 async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
   const subject = {issue: labeled.issue};
   const decision = decide(labeled, ctx.config);
-  if(!decision.fire) return skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx);
+  if(!decision.fire) return notReadyAfter(await skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx), decision, labeled, ctx, hooks);
   const delivered = {...subject, issueClass: decision.issueClass};
   const braked = await hooks.brake?.(labeled, ctx) ?? null;
   if(braked !== null) return skip(deliveryId, {...delivered, outcome: braked}, ctx);
@@ -357,7 +382,8 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
     // A label already off decides nothing, so its row names no `issue`: with one it would end a
     // dependency hold, such as the one whose own write took the label off.
     if(fresh.reason === REASONS.takenOff(ctx.config.labels.run)) return skip(deliveryId, {outcome: fresh.reason, detail: `#${labeled.issue}`}, ctx, undefined, subject);
-    return skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx);
+    const now = {...labeled, labels: read.thread.issue.labels};
+    return notReadyAfter(await skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx), fresh, now, ctx, hooks);
   }
   const {issueClass, routine} = fresh;
   if(issueClass !== decision.issueClass) {
@@ -374,6 +400,26 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   if(target === null) return skip(deliveryId, {...subject, issueClass, routine, outcome: OUTCOME_NO_TARGET, actor}, ctx, ctx.messages.noTarget(subject, routine));
   const suffix = await hooks.fireSuffix?.(ctx) ?? '';
   return fire({deliveryId, subject, issueClass, routine, target, text: `#${labeled.issue}${suffix}`, actor}, ctx, hooks);
+}
+
+/**
+ * Tells `hooks.onNotReady` of a run label skipped for a not-ready label, once its skip is logged.
+ * A hook that throws is logged: the delivery is claimed and decided, and its answer stands.
+ * @param response - The answer of the skip
+ * @param decision - What the run label was decided as
+ * @param labeled - The issue, with the labels the decision read
+ * @param ctx - The context
+ * @param hooks - The hooks
+ * @returns The answer of the skip
+ */
+async function notReadyAfter(response: Response, decision: Decision, labeled: LabeledIssue, ctx: Ctx, hooks: DispatcherHooks): Promise<Response> {
+  if(decision.fire || decision.notReady === undefined || !hooks.onNotReady) return response;
+  try {
+    await hooks.onNotReady(labeled, decision.notReady, ctx);
+  } catch(err) {
+    console.error(`onNotReady of #${labeled.issue} failed: ${String(err)}`);
+  }
+  return response;
 }
 
 /**
@@ -478,14 +524,15 @@ async function skip(deliveryId: string, event: Omit<DispatchEvent, 'kind'>, ctx:
  * @param detail - What the event says
  * @param deliveryId - The delivery
  * @param ctx - The context
+ * @param extra - What ends the alert, given the fire it closes
  * @returns The answer, or null when no fire is open
  */
-async function closeFire(query: FireQuery, outcome: string, detail: string | undefined, deliveryId: string, ctx: Ctx): Promise<Response | null> {
+async function closeFire(query: FireQuery, outcome: string, detail: string | undefined, deliveryId: string, ctx: Ctx, extra?: (open: UnclosedFire) => Promise<string | null>): Promise<Response | null> {
   const {open} = await ctx.deps.store.fireStatus(query);
   if(!open) return null;
   if(!await ctx.deps.store.claim(deliveryId)) return duplicate();
   const report: FinishReport = {issue: open.issue, ref: open.ref, routine: open.routine, outcome, detail, sessionUrl: open.sessionUrl};
-  const alert = await notify(ctx, ctx.messages.finish(report));
+  const alert = await notify(ctx, ctx.messages.finish(report, await extra?.(open) ?? undefined));
   await record(deliveryId, {kind: 'finish', ...report, detail: withNotifyFailure(detail, alert)}, ctx);
   return new Response(`closed ${open.routine}`);
 }
@@ -547,7 +594,16 @@ async function fromPullRequest(delivery: GithubDelivery, ctx: Ctx, hooks: Dispat
   let response: Response | null = null;
   const labeled = parsePullRequestLabeled(payload);
   if(labeled?.sameRepository && pullRequest.closeOn.label !== undefined && labeled.label === pullRequest.closeOn.label) {
-    response = await closePull(labeled.branch, labeled.pull, deliveryId, ctx);
+    const {onLabelClose} = hooks;
+    const extra = onLabelClose && (async (fire: UnclosedFire) => {
+      try {
+        return await onLabelClose(fire, labeled, ctx, delivery);
+      } catch(err) {
+        console.error(`onLabelClose of pr #${labeled.pull} failed: ${String(err)}`);
+        return null;
+      }
+    });
+    response = await closePull(labeled.branch, labeled.pull, deliveryId, ctx, extra);
   }
   const state = parsePullRequestState(payload);
   if(state?.action === 'opened' && state.sameRepository && pullRequest.closeOn.opened) response = await closePull(state.branch, state.pull, deliveryId, ctx);
@@ -563,12 +619,13 @@ async function fromPullRequest(delivery: GithubDelivery, ctx: Ctx, hooks: Dispat
  * @param pull - The pull request
  * @param deliveryId - The delivery
  * @param ctx - The context
+ * @param extra - What ends the alert, given the fire it closes: the label path's hook
  * @returns The answer, or null when the branch names no issue or no fire is open
  */
-async function closePull(branch: string, pull: number, deliveryId: string, ctx: Ctx): Promise<Response | null> {
+async function closePull(branch: string, pull: number, deliveryId: string, ctx: Ctx, extra?: (open: UnclosedFire) => Promise<string | null>): Promise<Response | null> {
   const issue = branchIssue(branch, ctx.config.pullRequest.issueBranch);
   if(issue === null) return null;
-  return closeFire({routines: executorRoutines(ctx.config), issue}, 'pr', `PR #${pull}`, deliveryId, ctx);
+  return closeFire({routines: executorRoutines(ctx.config), issue}, 'pr', `PR #${pull}`, deliveryId, ctx, extra);
 }
 
 /**
@@ -690,29 +747,42 @@ async function sweepUnclosed(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promi
 
 /**
  * Sends each refused fire again, under a delivery per attempt, with the routine of its actor;
- * gives up, alerted once, at `timings.maxRetries`.
+ * withdraws it while the same routine has a fire open on its subject, or once its mandate is gone;
+ * asks the refusal hooks as a first fire does; gives up, alerted once, at `timings.maxRetries`
+ * attempts, a deferred one not counted, or on the last tick of its window once one was deferred.
  * @param ctx - The context
  * @param now - The tick's moment
+ * @param hooks - The hooks
  */
-async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
+async function retryRejected(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<void> {
   const {store} = ctx.deps;
-  const {maxRetries, retryWindowHours} = ctx.config.timings;
-  await eachIsolated('retryRejected', await store.rejectedFires(before(now, retryWindowHours * HOUR_MS)), async fire => {
-    const attempt = fire.retries + 1;
+  const {maxRetries, retryWindowHours, cronMinutes, unclosedAfterHours} = ctx.config.timings;
+  // A fire once deferred is listed for a second window, so a tick that finds it past the first gives it up.
+  const listed = await store.rejectedFires(before(now, retryWindowHours * HOUR_MS), before(now, 2 * retryWindowHours * HOUR_MS));
+  await eachIsolated('retryRejected', listed, async fire => {
+    const deferred = fire.deferred ?? 0;
+    const attempt = fire.retries - deferred + 1;
     const retried: RetriedFire = {issue: fire.issue, ref: fire.ref, routine: fire.routine, fireText: fire.fireText};
-    if(attempt > maxRetries) {
-      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries}/${maxRetries}`));
+    // A fire once deferred stays listed past its window, so a missed last tick still gives it up here.
+    if(deferred > 0 && fire.createdAt !== undefined && Date.parse(fire.createdAt) + retryWindowHours * HOUR_MS < now.getTime()) {
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${OUTCOME_DEFERRED} (${retryWindowHours}h)`));
       return;
     }
-    const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${attempt}`;
-    const mandate = await mandateOf(fire, ctx);
+    if(attempt > maxRetries) {
+      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${fire.retries - deferred}/${maxRetries}`));
+      return;
+    }
+    const deliveryId = `${RETRY_DELIVERY_PREFIX}${fire.id}:${fire.retries + 1}`;
+    const subject: Subject = {issue: fire.issue, ref: fire.ref};
+    const {open} = await store.fireStatus({routines: [fire.routine], issue: fire.issue, refs: fire.ref === undefined ? undefined : [fire.ref], startedSince: before(now, unclosedAfterHours * HOUR_MS)});
+    const mandate = open ? {withdrawn: REASONS.running(fire.routine)} : await mandateOf(fire, ctx, hooks);
     if(mandate.tokenRefused) await invalidToken(ctx, now);
     if(!await store.claim(deliveryId)) return;
     if(mandate.withdrawn !== undefined) {
       // No `issue` on this row: it does not decide the run label, so it must not end a dependency
       // hold. The issue is in `detail`, and in the subject an alert of a failed write names.
       const withdrawal = {kind: 'skip', ref: fire.ref, routine: fire.routine, actor: fire.actor, outcome: OUTCOME_WITHDRAWN, detail: `${fire.issue === undefined ? '' : `#${fire.issue}: `}${mandate.withdrawn}`} as const;
-      await record(deliveryId, withdrawal, ctx, {issue: fire.issue, ref: fire.ref});
+      await record(deliveryId, withdrawal, ctx, subject);
       await store.markAlerted(fire.id);
       return;
     }
@@ -724,16 +794,28 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
       return;
     }
     const result = await fireRoutine(target, fire.fireText, ctx.deps.fetch);
-    const refusal = result.ok ? undefined : failureOf(result);
-    const comment = result.ok ? await sessionComment(retried, result.sessionUrl, fire.routine, ctx) : {};
-    await record(deliveryId, {kind: 'fire', ...row, sessionUrl: result.sessionUrl, outcome: result.ok ? OUTCOME_FIRED : OUTCOME_REJECTED, detail: refusal ?? comment.failure, fireText: fire.fireText}, ctx);
     if(result.ok) {
+      const comment = await sessionComment(retried, result.sessionUrl, fire.routine, ctx);
+      await record(deliveryId, {kind: 'fire', ...row, sessionUrl: result.sessionUrl, outcome: OUTCOME_FIRED, detail: comment.failure, fireText: fire.fireText}, ctx);
       await store.markRetried(fire.id);
       await notify(ctx, ctx.messages.retryAccepted(retried, attempt, result.sessionUrl));
-    } else if(attempt >= maxRetries) {
-      await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${attempt}/${maxRetries})`));
+      if(comment.invalidCredential) await invalidToken(ctx, now);
+      return;
     }
-    if(comment.invalidCredential) await invalidToken(ctx, now);
+    const refusal = failureOf(result);
+    const resumed = await hooks.onFireRefused?.(subject, fire.routine, result.status, ctx) ?? null;
+    if(resumed !== null) {
+      await record(deliveryId, {kind: 'fire', ...row, outcome: OUTCOME_RETRIED, detail: `${refusal} | ${resumed}`, fireText: fire.fireText}, ctx);
+      await store.markRetried(fire.id);
+      return;
+    }
+    const defers = await hooks.deferRefused?.(result.status, ctx) ?? false;
+    await record(deliveryId, {kind: 'fire', ...row, outcome: defers ? OUTCOME_DEFERRED : OUTCOME_REJECTED, detail: refusal, fireText: fire.fireText}, ctx);
+    // A deferral spends a tick of the window and no attempt, so a fire once deferred can leave the
+    // window before `maxRetries`: its last tick there gives it up.
+    const lastTick = fire.createdAt !== undefined && Date.parse(fire.createdAt) + retryWindowHours * HOUR_MS < now.getTime() + cronMinutes * MINUTE_MS;
+    if((defers || deferred > 0) && lastTick) await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${retryWindowHours}h)`));
+    else if(!defers && attempt >= maxRetries) await alertAndMark(ctx, fire.id, ctx.messages.retryGivenUp(retried, `${refusal} (${attempt}/${maxRetries})`));
   });
 }
 
@@ -748,7 +830,10 @@ async function retryRejected(ctx: Ctx, now: Date): Promise<void> {
  * @param ctx - The context
  * @returns Why the retry is withdrawn, if it is, and whether GitHub refused the token
  */
-async function mandateOf(fire: RejectedFire, ctx: Ctx): Promise<{withdrawn?: string; tokenRefused?: boolean;}> {
+async function mandateOf(fire: RejectedFire, ctx: Ctx, hooks: DispatcherHooks): Promise<{withdrawn?: string; tokenRefused?: boolean;}> {
+  const hooked = await hooks.retryMandate?.(fire, ctx);
+  if(hooked === null) return {};
+  if(hooked !== undefined) return {withdrawn: hooked};
   if(fire.issue === undefined || !ctx.github) return {};
   const read = await ctx.github.issue(fire.issue);
   if(!read.ok || !read.data) return {tokenRefused: read.invalidCredential === true};

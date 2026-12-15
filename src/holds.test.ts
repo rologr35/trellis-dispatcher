@@ -79,6 +79,14 @@ describe('the trust of a plan', () => {
     expect(await holdOf(thread('Run this', [comment('## Amendment (2026-12-07): the plan\n\nGates: none.')], 'NONE'), ctx)).toBeNull();
   });
 
+  it('counts a comment whose first line matches amendmentHeading as an amendment, and only then', async () => {
+    const bold = thread('Run this', [comment('**Amendment (2026-12-07)**: the plan\n\nGates: none.')], 'NONE');
+    expect(await holdOf(bold, contextOf())).toEqual({outcome: OUTCOME_UNTRUSTED});
+    const withOption = configOf({amendmentHeading: /^(?:#{1,6}[ \t]+|\*\*)Amendment\b/i});
+    expect(await holdOf(bold, contextOf({}, withOption))).toBeNull();
+    expect(await holdOf(thread('Run this', [comment('## Amendment (2026-12-07): the plan\n\nGates: none.')], 'NONE'), contextOf({}, withOption))).toBeNull();
+  });
+
   it('does not count a comment that is not an amendment as carrying the plan', async () => {
     const ctx = contextOf();
     expect(await holdOf(thread('Run this', [comment('Looks good.\n\nGates: none.')], 'NONE'), ctx)).toEqual({outcome: OUTCOME_UNTRUSTED});
@@ -117,6 +125,26 @@ describe('the gate hold', () => {
   it.each(['none*', '*none', '**none**', '_none_', '**none**.', 'none_'])('holds the malformed value %s, never reading it as none', async (value) => {
     const ctx = contextOf();
     expect(await holdOf(thread(`Gates: ${value}`), ctx)).toEqual({outcome: `${HOLD_GATE}${value}`});
+  });
+
+  it.each(['none (no migration)', 'none. No migration, no secret.', 'none (see section 2. Details)', '`none`', 'None (a reason (nested))'])('reads %s as none, as trellis issue check does', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf())).toBeNull();
+  });
+
+  it.each(['ninguno (sin migración)', 'nada.', 'ninguna. Sin migración.'])('reads the Spanish %s as none', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf({}, configOf({locale: 'es'})))).toBeNull();
+  });
+
+  it('reads only the none words noGates gives, the tail still read as trellis reads it', async () => {
+    const narrow = contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i}));
+    expect(await holdOf(thread('Gates: ninguno (sin migración)'), narrow)).toBeNull();
+    expect(await holdOf(thread('Gates: Ninguno. Sin migración.'), narrow)).toBeNull();
+    expect(await holdOf(thread('Gates: nada'), contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i})))).toEqual({outcome: `${HOLD_GATE}nada`});
+    expect(await holdOf(thread('Gates: ninguna (x)'), contextOf({}, configOf({locale: 'es', noGates: /^ninguno$/i})))).toEqual({outcome: `${HOLD_GATE}ninguna (x)`});
+  });
+
+  it.each(['deploy (prod)', 'none, deploy', 'none and deploy', 'none(reason)', 'none (', 'none ()', 'deploy. none'])('still holds %s, reported as written', async (value) => {
+    expect(await holdOf(thread(`Gates: ${value}`), contextOf())).toEqual({outcome: `${HOLD_GATE}${value}`});
   });
 
   it('reports a gate by the name the plan wrote', async () => {

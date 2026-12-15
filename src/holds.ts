@@ -86,11 +86,11 @@ export async function holdOf(thread: IssueThread, ctx: HoldContext): Promise<Hol
  * The texts a plan is read from: the body when a trusted author wrote it, and every amendment a
  * trusted author wrote, which is how a person makes an outsider's issue a plan.
  * @param thread - The issue and its comments
- * @param config - The locale and the trusted associations
+ * @param config - The locale, the trusted associations and the amendment heading
  * @returns The texts, or null when nobody trusted wrote or amended the plan
  */
 function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | null {
-  const heading = amendmentHeading(vocabulary(config.locale).amendment);
+  const heading = config.amendmentHeading ?? amendmentHeading(vocabulary(config.locale).amendment);
   const amendments = thread.comments.filter(each => isTrusted(config, each.authorAssociation) && heading.test(firstLine(each.body))).map(each => each.body);
   if(isTrusted(config, thread.issue.authorAssociation)) return [thread.issue.body, ...amendments];
   return amendments.length > 0 ? amendments : null;
@@ -101,14 +101,52 @@ function trustedPlan(thread: IssueThread, config: DispatcherConfig): string[] | 
  * empty one names a gate too, and so does a malformed one: emphasis around the none word
  * (`*none`, `**none**`) is not the none word, and the value is reported as the plan wrote it.
  * @param plan - The texts
- * @param config - The locale
+ * @param config - The locale, and the none words when it gives them
  * @returns The gates named, empty when every line says none, or null when no text has the line
  */
 function gatesOf(plan: readonly string[], config: DispatcherConfig): string[] | null {
   const words = vocabulary(config.locale);
   const values = plan.flatMap(text => [...text.matchAll(labelledLine(words.gates))].map(match => match[1].trim()));
   if(values.length === 0) return null;
-  return values.filter(value => !words.noGates.test(value));
+  return values.filter(value => !isNone(value, config.noGates ?? words.noGates));
+}
+
+/**
+ * Whether a `Gates:` value says the plan names no gate, read as trellis's `issue check` reads it
+ * (`gatesOf` of `scripts/issue-check.mjs`): its reasons in parentheses dropped, then its first
+ * sentence, split into names at commas and conjunctions; none when one name is left and it is the
+ * none word. A gate name with parentheses of its own is read without them, which can only name a gate.
+ * @param value - The value, trimmed
+ * @param none - The none word of the locale
+ * @returns Whether it is none
+ */
+function isNone(value: string, none: RegExp): boolean {
+  const names = withoutReasons(value).split(/\.(?:\s|$)/)[0].split(/,|\s(?:and|y|e)\s/)
+    .map(name => name.trim().replace(/^`(.*)`$/, '$1')).filter(Boolean);
+  return names.length === 1 && none.test(names[0]);
+}
+
+/**
+ * A value without the reasons it gives in parentheses: a `(` that follows a word and one or more
+ * spaces, with what follows it to its matching `)`, when what it holds has a letter or a digit.
+ * A port of `withoutReasons` of trellis's `scripts/issue-check.mjs`.
+ * @param value - The value
+ * @returns The value without them
+ */
+function withoutReasons(value: string): string {
+  let out = '';
+  for(let i = 0; i < value.length; i++) {
+    let end = -1;
+    if(value[i] === '(' && /[^\s,]\s+$/.test(out)) {
+      for(let depth = 0, j = i; j < value.length && end < 0; j++) {
+        if(value[j] === '(') depth++;
+        if(value[j] === ')' && --depth === 0) end = j;
+      }
+    }
+    if(end > i && /[\p{L}\p{N}]/u.test(value.slice(i, end))) i = end;
+    else out += value[i];
+  }
+  return out;
 }
 
 /**

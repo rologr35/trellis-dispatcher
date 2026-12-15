@@ -46,9 +46,21 @@ describe('readConfig', () => {
     ['pullRequest.closeOn', config => config.pullRequest.closeOn, {opened: false}],
     ['pullRequest.closeDeclared', config => config.pullRequest.closeDeclared, false],
     ['sessionComment', config => config.sessionComment, false],
+    ['amendmentHeading', config => config.amendmentHeading, undefined],
+    ['noGates', config => config.noGates, undefined],
     ['timings', config => config.timings, {unclosedAfterHours: 2, cronMinutes: 15, maxRetries: 8, retryWindowHours: 12, pendingAfterMinutes: MIN_PENDING_AGE_MINUTES}]
   ])('defaults %s', (_key, read, expected) => {
     expect(read(valid(REQUIRED))).toEqual(expected);
+  });
+
+  it('reads amendmentHeading as a RegExp, a string with no flags and a RegExp with its own', () => {
+    expect(valid({...REQUIRED, amendmentHeading: '^\\*\\*Amendment'}).amendmentHeading).toEqual(/^\*\*Amendment/);
+    expect(valid({...REQUIRED, amendmentHeading: /^\*\*amendment/i}).amendmentHeading).toEqual(/^\*\*amendment/i);
+  });
+
+  it('reads noGates as a RegExp, a string with no flags and a RegExp with its own', () => {
+    expect(valid({...REQUIRED, noGates: '^ninguno$'}).noGates).toEqual(/^ninguno$/);
+    expect(valid({...REQUIRED, noGates: /^ninguno$/i}).noGates).toEqual(/^ninguno$/i);
   });
 
   it('lets the input override each default, a timing alone keeping the others', () => {
@@ -121,6 +133,13 @@ describe('readConfig', () => {
     ['pullRequest.closeOn.label', {pullRequest: {closeOn: {label: 5}}}],
     ['pullRequest.closeOn', {pullRequest: {closeOn: true}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '[bad'}}],
+    ['amendmentHeading', {amendmentHeading: '[bad'}],
+    ['amendmentHeading', {amendmentHeading: 5}],
+    ['amendmentHeading', {amendmentHeading: /^Amendment/g}],
+    ['amendmentHeading', {amendmentHeading: /^Amendment/y}],
+    ['noGates', {noGates: '(bad'}],
+    ['noGates', {noGates: ['none']}],
+    ['noGates', {noGates: /^none$/g}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[[:digit:]]+-[[:alnum:]-]+$'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: '^[0-9]+-[a-z[:digit:]-]+$'}}],
     ['pullRequest.issueBranch', {pullRequest: {issueBranch: /^[0-9]+-[^[:space:]]+$/}}],
