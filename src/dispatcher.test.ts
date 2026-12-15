@@ -1899,6 +1899,24 @@ describe('scheduled: mergeReady', () => {
     expect(lookups.mock.calls.filter(([id]) => id.startsWith('merge:'))).toHaveLength(MERGE_LOOKUPS);
   });
 
+  it('alerts once a day when heads already tried fill the lookups and leave a pull request unread', async () => {
+    const tried = Array.from({length: MERGE_LOOKUPS}, (_, at) => ({...READY, number: 30 + at, branch: `${40 + at}-x`, headSha: `s${at}`}));
+    const h = merging({github: {pullRequests: [...tried, {...READY, number: 90}]}});
+    for(const pull of tried) await h.store.complete(`merge:${pull.number}:${pull.headSha}`, {kind: 'skip', ref: `pr#${pull.number}`, outcome: OUTCOME_MERGE_FAILED});
+    await h.tick();
+    await h.tick();
+    expect(h.merge).not.toHaveBeenCalled();
+    expect(h.notifier.sent).toEqual([messages(h.config).mergeLookupsFull(MERGE_LOOKUPS)]);
+  });
+
+  it('says nothing when the heads already tried are all there is', async () => {
+    const tried = Array.from({length: MERGE_LOOKUPS}, (_, at) => ({...READY, number: 30 + at, branch: `${40 + at}-x`, headSha: `s${at}`}));
+    const h = merging({github: {pullRequests: tried}});
+    for(const pull of tried) await h.store.complete(`merge:${pull.number}:${pull.headSha}`, {kind: 'skip', ref: `pr#${pull.number}`, outcome: OUTCOME_MERGE_FAILED});
+    await h.tick();
+    expect(h.notifier.sent).toEqual([]);
+  });
+
   it.each<[string, FakeGithubData]>([
     ['a draft', {pullRequests: [{...READY, draft: true}]}],
     ['a pull request labelled for a person', {pullRequests: [{...READY, labels: ['human']}]}],

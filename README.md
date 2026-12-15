@@ -294,7 +294,7 @@ Each head is tried once. A refusal, a 5xx included, is alerted and not tried aga
 
 Its limits:
 
-- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick.
+- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick: when they fill it and leave a pull request unread, a person is alerted once a day to close them or push to them.
 - A stop mark leaves the issue's pull requests to a person for good, a later run's included.
 - Only check runs are read. A project whose CI reports only commit statuses merges nothing: its checks read as `missing`. A commit status the base requires is enforced by GitHub's branch protection when `hooks.merge` merges, not by the core.
 - A required check counts by its name, whatever app created it, and the mark of a class is matched against the body the run wrote. A project that wants a check bound to its app, or a mark a person or a reviewer wrote, says so in `hooks.mergeVeto`.
@@ -398,7 +398,7 @@ No new migration.
 What a 0.3.0 consumer changes:
 
 - Nothing, without `merge` in its configuration: no pull request is read and no new row is written.
-- A `Messages` or `Words` object built by hand, rather than by `messages(config)`, adds `autoMerged` and `mergeFailed`, and the words `autoMerged`, `mergeFailed`, `delivers` and `mergeByHand`.
+- A `Messages` or `Words` object built by hand, rather than by `messages(config)`, adds `autoMerged`, `mergeFailed` and `mergeLookupsFull`, and the words `autoMerged`, `mergeFailed`, `mergeLookupsFull`, `delivers` and `mergeByHand`.
 
 ### 0.3.0
 

@@ -315,6 +315,16 @@ describe('autoMerged', () => {
   });
 });
 
+describe('mergeLookupsFull', () => {
+  it('es', () => {
+    expect(es.mergeLookupsFull(20)).toBe('20 PRs ya intentadas por el dispatcher ocupan cada tick: las más nuevas no se mezclan. Ciérralas o haz push a ellas');
+  });
+
+  it('en', () => {
+    expect(en.mergeLookupsFull(20)).toBe('20 pull requests the dispatcher already tried fill every tick: newer ones are not merged. Close them or push to them');
+  });
+});
+
 describe('mergeFailed', () => {
   const PULL_20 = 'https://github.com/owner/repo/pull/20';
 

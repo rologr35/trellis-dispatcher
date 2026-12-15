@@ -82,6 +82,7 @@ export interface Words {
   withdrawn: string;
   personStarts: string;
   autoMerged(pull: number, title: string): string;
+  mergeLookupsFull(tried: number): string;
   mergeFailed(pull: number, reason: string, title: string): string;
   delivers(issue: number): string;
   mergeByHand: string;
@@ -138,6 +139,8 @@ export interface Messages {
   personStarts: string;
   /** A pull request `hooks.merge` merged, with the issue it delivers. */
   autoMerged(pull: number, issue: number, title: string): string;
+  /** Pull requests already tried that fill the lookups of a tick, so newer ones are not read. */
+  mergeLookupsFull(tried: number): string;
   /** A pull request `hooks.merge` did not merge, with why. */
   mergeFailed(pull: number, issue: number, title: string, reason: string): string;
 }
@@ -213,6 +216,7 @@ export function messages(config: MessageConfig): Messages {
     waitNotWithdrawn: subject => lines(`${name(subject)}: ${words.waitNotWithdrawn}`, link(subject.issue)),
     withdrawn: words.withdrawn,
     personStarts: words.personStarts,
+    mergeLookupsFull: tried => words.mergeLookupsFull(tried),
     autoMerged: (pull, issue, title) => lines(words.autoMerged(pull, title), words.delivers(issue), pullLink(pull)),
     mergeFailed: (pull, issue, title, reason) => lines(words.mergeFailed(pull, reason, title), words.delivers(issue), words.mergeByHand, pullLink(pull))
   };

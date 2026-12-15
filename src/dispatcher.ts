@@ -1,6 +1,6 @@
 import {type DispatcherConfig, isRoutineName, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubPullRequest, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
@@ -1036,9 +1036,14 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
   let read = 0;
   let lookups = 0;
   for(const pull of listed.data ?? []) {
-    if(read >= MERGE_CANDIDATES || lookups >= MERGE_LOOKUPS) return;
+    if(read >= MERGE_CANDIDATES) return;
     const listedVerdict = pullVerdict(pull, config);
     if(!listedVerdict.eligible) continue;
+    if(lookups >= MERGE_LOOKUPS) {
+      // Heads already tried, oldest first, would keep this one unread on every tick: a person is told.
+      await alertOnce(ctx, `${MERGE_FULL_DELIVERY_PREFIX}${now.toISOString().slice(0, 10)}`, ctx.messages.mergeLookupsFull(lookups - read));
+      return;
+    }
     const deliveryId = `${MERGE_DELIVERY_PREFIX}${pull.number}:${pull.headSha}`;
     lookups++;
     if(await deps.store.outcomeOf(deliveryId) !== undefined) continue;
