@@ -44,5 +44,8 @@ export const en: Words = {
   mergeFailed: (pull, reason, title) => `PR #${pull} not merged (${reason}): ${title}`,
   mergeLookupsFull: tried => `${tried} pull requests the dispatcher already tried fill every tick: the ones after them are not read. Close them or push to them`,
   delivers: issue => `Delivers #${issue}`,
-  mergeByHand: 'A person merges it, or a push tries again'
+  mergeByHand: 'A person merges it, or a push tries again',
+  quotaHold: (run, fires, hours) => `The dispatcher does not fire ${run}: the quota of ${fires} fires in ${hours} h is spent. Put ${run} back once the window frees.`,
+  quotaUnreadable: run => `A quota is configured, but the log cannot count fires (its store has no countFires): ${run} fires nothing and the chain does not move`,
+  chainFailed: (run, failure) => `the chain could not put ${run} on (${failure}); it stays queued, and the next run end or tick tries again`
 };

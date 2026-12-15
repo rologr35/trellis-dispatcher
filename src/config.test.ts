@@ -205,6 +205,61 @@ describe('merge', () => {
   });
 });
 
+describe('quota', () => {
+  it('is absent without the key', () => {
+    expect(valid(REQUIRED).quota).toBeUndefined();
+  });
+
+  it('keeps the fires and the window as given, a window of a fraction of an hour included', () => {
+    expect(valid({...REQUIRED, quota: {fires: 3, windowHours: 0.5}}).quota).toEqual({fires: 3, windowHours: 0.5});
+  });
+
+  it.each<[string, unknown]>([
+    ['quota', 3],
+    ['quota.fires', {windowHours: 5}],
+    ['quota.fires', {fires: 0, windowHours: 5}],
+    ['quota.fires', {fires: 1.5, windowHours: 5}],
+    ['quota.fires', {fires: '3', windowHours: 5}],
+    ['quota.windowHours', {fires: 3}],
+    ['quota.windowHours', {fires: 3, windowHours: 0}],
+    ['quota.windowHours', {fires: 3, windowHours: Number.POSITIVE_INFINITY}],
+    ['quota.window', {fires: 3, windowHours: 5, window: 5}]
+  ])('refuses %s', (key, quota) => {
+    expect(readConfig({...REQUIRED, quota})).toEqual({invalid: [key]});
+  });
+});
+
+describe('chain', () => {
+  it('is absent without the key', () => {
+    expect(valid(REQUIRED).chain).toBeUndefined();
+  });
+
+  it('defaults maxInFlight to one, and keeps one given', () => {
+    expect(valid({...REQUIRED, chain: {label: 'queued'}}).chain).toEqual({label: 'queued', maxInFlight: 1});
+    expect(valid({...REQUIRED, chain: {label: 'queued', maxInFlight: 3}}).chain).toEqual({label: 'queued', maxInFlight: 3});
+  });
+
+  it.each<[string, unknown]>([
+    ['chain', 'queued'],
+    ['chain.label', {}],
+    ['chain.label', {label: ' '}],
+    ['chain.label', {label: 'autonomy-run'}],
+    ['chain.label', {label: 'human'}],
+    ['chain.label', {label: 'not-ready'}],
+    ['chain.label', {label: 'M'}],
+    ['chain.maxInFlight', {label: 'queued', maxInFlight: 0}],
+    ['chain.maxInFlight', {label: 'queued', maxInFlight: 1.5}],
+    ['chain.order', {label: 'queued', order: 'age'}]
+  ])('refuses %s', (key, chain) => {
+    expect(readConfig({...REQUIRED, chain})).toEqual({invalid: [key]});
+  });
+
+  it('refuses a label equal to a human label or a not-ready label the input names', () => {
+    expect(readConfig({...REQUIRED, labels: {...REQUIRED.labels, human: 'by-hand'}, chain: {label: 'by-hand'}})).toEqual({invalid: ['chain.label']});
+    expect(readConfig({...REQUIRED, labels: {...REQUIRED.labels, notReady: ['not-ready', 'blocked']}, chain: {label: 'blocked'}})).toEqual({invalid: ['chain.label']});
+  });
+});
+
 describe('trellisPreset', () => {
   it('maps the three keys of trellis.config', () => {
     const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^[0-9]+-[a-z]+$', 'project.locale': 'es'});

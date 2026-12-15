@@ -1,10 +1,10 @@
 import {type DispatcherConfig, isRoutineName, isStopMark, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CHAIN_DELIVERY_PREFIX, chainRef, CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, MERGE_FULL_DELIVERY_PREFIX, HOLD_QUOTA, OUTCOME_CHAIN_FAILED, OUTCOME_CHAINED, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_QUOTA_UNREADABLE, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
 import {failureOf, GithubApi, type GithubClient, type GithubIssue, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
-import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
+import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
 import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
@@ -16,7 +16,8 @@ import {HOUR_MS, MINUTE_MS} from './time';
  * label on an issue, and closes the fire from what GitHub says; and the routes a run reports its
  * end and its waits to. Every decision is one row of the log, claimed by its delivery first.
  * Its `scheduled`: the passes of a cron tick, which alert the fires that never closed, retry the
- * refused ones and the declared closes that failed, and unblock the issues held for a dependency.
+ * refused ones and the declared closes that failed, unblock the issues held for a dependency, start
+ * the next queued issue with `chain`, and hand a ready pull request to `hooks.merge` with `merge`.
  */
 
 /** The Worker's bindings and secrets the core reads; a consumer's own pass through to its hooks and `targets`. */
@@ -257,6 +258,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     {name: 'retryRejected', run: (ctx, now) => retryRejected(ctx, now, hooks)},
     {name: 'retryDeclaredCloses', run: retryDeclaredCloses},
     {name: 'labelUnblocked', run: labelUnblocked},
+    ...config.chain ? [{name: 'advanceChain', run: advanceChain}] : [],
     ...config.merge ? [{name: 'mergeReady', run: (ctx: Ctx, now: Date) => mergeReady(ctx, now, hooks)}] : [],
     ...hooks.passes ?? []
   ];
@@ -422,8 +424,58 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
   const actor = labeled.sender || undefined;
   const target = ctx.config.targets(routine, actor, ctx.env);
   if(target === null) return skip(deliveryId, {...subject, issueClass, routine, outcome: OUTCOME_NO_TARGET, actor}, ctx, ctx.messages.noTarget(subject, routine));
+  const quota = await quotaHold(read.thread, issueClass, {...ctx, github: ctx.github});
+  if(quota) return skip(deliveryId, {...subject, issueClass, routine, outcome: quota.outcome, detail: quota.detail, actor}, ctx);
   const suffix = await hooks.fireSuffix?.(ctx) ?? '';
   return fire({deliveryId, subject, issueClass, routine, target, text: `#${labeled.issue}${suffix}`, actor}, ctx, hooks);
+}
+
+/**
+ * The hold of a run at the quota, with its writes made: the run label off, and a comment, or with
+ * `chain` the chain label on, so the chain fires it once the window frees; an issue of a class only a
+ * person starts, which the chain never starts, gets the comment. A store that cannot count holds
+ * every run, unwritten, alerted once a day. A retry never comes here: its first fire was checked.
+ * @param thread - The issue about to fire
+ * @param issueClass - The class it fires as
+ * @param ctx - The context, with its client
+ * @returns The hold, or null when the run may fire
+ */
+async function quotaHold(thread: IssueThread, issueClass: string, ctx: Ctx & {github: GithubClient;}): Promise<{outcome: string; detail?: string;} | null> {
+  const {quota, chain, labels} = ctx.config;
+  if(!quota) return null;
+  const now = ctx.deps.now();
+  const spent = await quotaSpent(ctx, now);
+  if(spent === false) return null;
+  if(spent === undefined) {
+    await quotaUnreadable(ctx, now);
+    return {outcome: OUTCOME_QUOTA_UNREADABLE};
+  }
+  const outcome = `${HOLD_QUOTA}${quota.fires} fires in ${quota.windowHours} h`;
+  if(chain && !labels.humanOnlyClasses.includes(issueClass)) return holdRun(thread, ctx, outcome, [chain.label]);
+  return holdRun(thread, ctx, outcome, [], ctx.messages.quotaHold(quota.fires, quota.windowHours));
+}
+
+/**
+ * Alerts once a day a quota the store cannot count.
+ * @param ctx - The context
+ * @param now - The moment
+ */
+async function quotaUnreadable(ctx: Ctx, now: Date): Promise<void> {
+  await alertOnce(ctx, `quota-unreadable:${now.toISOString().slice(0, 10)}`, ctx.messages.quotaUnreadable());
+}
+
+/**
+ * Whether the quota is spent: the executor fires of its window at or above its count.
+ * @param ctx - The context
+ * @param now - The moment the window ends at
+ * @returns Whether it is, false with no quota, undefined when the store cannot count
+ */
+async function quotaSpent(ctx: Ctx, now: Date): Promise<boolean | undefined> {
+  const {quota} = ctx.config;
+  if(!quota) return false;
+  const {store} = ctx.deps;
+  if(!store.countFires) return undefined;
+  return await store.countFires(executorRoutines(ctx.config), before(now, quota.windowHours * HOUR_MS)) >= quota.fires;
 }
 
 /**
@@ -558,6 +610,7 @@ async function closeFire(query: FireQuery, outcome: string, detail: string | und
   const report: FinishReport = {issue: open.issue, ref: open.ref, routine: open.routine, outcome, detail, sessionUrl: open.sessionUrl};
   const alert = await notify(ctx, ctx.messages.finish(report, await extra?.(open) ?? undefined));
   await record(deliveryId, {kind: 'finish', ...report, detail: withNotifyFailure(detail, alert)}, ctx);
+  await chainAfter(ctx);
   return new Response(`closed ${open.routine}`);
 }
 
@@ -715,6 +768,8 @@ async function handleFinish(request: Request, ctx: Ctx, hooks: DispatcherHooks):
   const alert = !open && closed ? null : await notify(ctx, ctx.messages.finish(report));
   await ctx.deps.store.append({kind: 'finish', ...report, detail: alert ? withNotifyFailure(report.detail, alert) : report.detail});
   await hooks.onFinish?.(report, 'session_url' in body ? {...body, session_url: report.sessionUrl} : body, ctx);
+  // Only a report that closes a fire frees a slot: one a GitHub event closed already advanced the chain.
+  if(open) await chainAfter(ctx);
   return new Response('recorded');
 }
 
@@ -996,6 +1051,120 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
     else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
   });
+}
+
+/**
+ * Advances the chain after a run ended, on a webhook or the finish route: one that throws is logged,
+ * and the answer stands.
+ * @param ctx - The context
+ */
+async function chainAfter(ctx: Ctx): Promise<void> {
+  if(!ctx.config.chain) return;
+  try {
+    await advanceChain(ctx, ctx.deps.now());
+  } catch(err) {
+    console.error(`advanceChain failed: ${String(err)}`);
+  }
+}
+
+/**
+ * The continuous mode: starts the oldest queued issue the run label would fire, when a slot is free
+ * and the quota is not spent. It repairs first an issue an earlier advance left with both labels.
+ * It puts the run label on, then takes the chain label off, so a failure between the two leaves both,
+ * never neither; the run label's own delivery then fires it through the normal path. Its row has no
+ * `issue`, so it ends no wait for a dependency.
+ * @param ctx - The context
+ * @param now - The moment of the advance
+ */
+async function advanceChain(ctx: Ctx, now: Date): Promise<void> {
+  const {github, config} = ctx;
+  const {chain} = config;
+  if(!chain || !github) return;
+  const {store} = ctx.deps;
+  const {run, human, humanOnlyClasses} = config.labels;
+  const queue = `is:issue is:open label:${quoted(chain.label)}`;
+  const doubled = await github.search(`${queue} label:${quoted(run)}`);
+  if(doubled.invalidCredential) return invalidToken(ctx, now);
+  for(const hit of doubled.data ?? []) {
+    // The search index lags: only an issue that carries both labels as read now is repaired.
+    const read = await github.issue(hit.number);
+    if(!read.data?.labels.includes(run) || !read.data.labels.includes(chain.label)) continue;
+    const removed = await github.removeLabel(hit.number, chain.label);
+    if(!removed.ok && removed.status !== 404) console.error(`advanceChain: taking ${chain.label} off #${hit.number} failed: ${failureOf(removed)}`);
+  }
+  const routines = executorRoutines(config);
+  // Every open fire, one logged after the moment of the tick included: a retry of this tick, a webhook's.
+  const inFlight = (await store.unclosedFires(LAST_MOMENT)).filter(fire => routines.includes(fire.routine)).length;
+  if(inFlight >= chain.maxInFlight) return;
+  const spent = await quotaSpent(ctx, now);
+  if(spent === undefined) await quotaUnreadable(ctx, now);
+  if(spent !== false) return;
+  const excluded = [run, human, ...humanOnlyClasses].map(label => ` -label:${quoted(label)}`).join('');
+  const listed = await github.search(`${queue}${excluded} sort:created-asc`);
+  if(!listed.ok) {
+    if(listed.invalidCredential) return invalidToken(ctx, now);
+    console.error(`advanceChain: searching the queue failed: ${failureOf(listed)}`);
+    return;
+  }
+  for(const hit of listed.data ?? []) {
+    const read = await github.issue(hit.number);
+    if(read.invalidCredential) return invalidToken(ctx, now);
+    if(!read.ok || !read.data || !startable(read.data, ctx.config)) continue;
+    return startChained(hit.number, ctx, github, now);
+  }
+}
+
+/** A moment after every row, as an ISO string compares: the cutoff that lists every open fire. */
+const LAST_MOMENT = new Date('9999-12-31T23:59:59.999Z');
+
+/**
+ * Whether the chain may start a queued issue as just read: it still carries the chain label and not
+ * the run label, is of no class only a person starts, and `decide` would fire it were the run label on it.
+ * @param read - The issue as GitHub answered it
+ * @param config - The configuration, with its chain
+ * @returns Whether it may
+ */
+function startable(read: GithubIssue, config: DispatcherConfig): boolean {
+  const {run} = config.labels;
+  if(!config.chain || read.pull || !read.labels.includes(config.chain.label) || read.labels.includes(run)) return false;
+  if(read.labels.some(label => config.labels.humanOnlyClasses.includes(label))) return false;
+  return decideRead({...read, labels: [...read.labels, run]}, config).fire;
+}
+
+/**
+ * Starts a queued issue: the run label on, then the chain label off, under a claim of its own.
+ * @param issue - The issue
+ * @param ctx - The context
+ * @param github - The client
+ * @param now - The moment of the advance
+ */
+async function startChained(issue: number, ctx: Ctx, github: GithubClient, now: Date): Promise<void> {
+  const {run} = ctx.config.labels;
+  const label = ctx.config.chain?.label ?? '';
+  const deliveryId = `${CHAIN_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
+  if(!await ctx.deps.store.claim(deliveryId)) return;
+  const own = {kind: 'skip', ref: chainRef(issue)} as const;
+  const added = await github.addLabel(issue, run);
+  if(!added.ok) {
+    const failure = failureOf(added);
+    await record(deliveryId, {...own, outcome: OUTCOME_CHAIN_FAILED, detail: failure}, ctx);
+    await alertOnce(ctx, `${CHAIN_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.chainFailed({issue}, `addLabel ${failure}`));
+    if(added.invalidCredential) await invalidToken(ctx, now);
+    return;
+  }
+  // A 404 is a chain label a concurrent repair took off: done.
+  const removed = await github.removeLabel(issue, label);
+  const kept = !removed.ok && removed.status !== 404 ? `${REMOVE_LABEL_CALL} ${failureOf(removed)}` : undefined;
+  await record(deliveryId, {...own, outcome: OUTCOME_CHAINED, detail: kept}, ctx);
+}
+
+/**
+ * A label as a search names it, in quotes.
+ * @param label - The label
+ * @returns The quoted label
+ */
+function quoted(label: string): string {
+  return `"${label}"`;
 }
 
 /**

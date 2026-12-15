@@ -47,5 +47,8 @@ export const es: Words = {
   mergeFailed: (pull, reason, title) => `PR #${pull} sin mezclar (${reason}): ${title}`,
   mergeLookupsFull: tried => `${tried} PRs ya intentadas por el dispatcher ocupan cada tick: las que siguen no se leen. Ciérralas o haz push a ellas`,
   delivers: issue => `Entrega #${issue}`,
-  mergeByHand: 'La mezcla una persona, o un push la intenta de nuevo'
+  mergeByHand: 'La mezcla una persona, o un push la intenta de nuevo',
+  quotaHold: (run, fires, hours) => `El dispatcher no lanza ${run}: se agotó la cuota de ${fires} arranques en ${hours} h. Vuelve a poner ${run} cuando la ventana se libere.`,
+  quotaUnreadable: run => `Hay cuota configurada, pero el registro no sabe contar arranques (su store no tiene countFires): no se lanza ${run} y la cadena no avanza`,
+  chainFailed: (run, failure) => `la cadena no pudo poner ${run} (${failure}); sigue en la cola y se reintenta al terminar una corrida o en el próximo tick`
 };

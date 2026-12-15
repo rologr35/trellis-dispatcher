@@ -162,6 +162,11 @@ export class MemoryEventStore implements EventStore {
     return latest?.outcome === OUTCOME_RELEASING;
   }
 
+  async countFires(routines: readonly string[], since: Date): Promise<number> {
+    const limit = since.toISOString();
+    return this.rows.filter(row => row.kind === 'fire' && row.outcome === OUTCOME_FIRED && routines.includes(row.routine ?? '') && row.created_at > limit).length;
+  }
+
   #latestWait(issue: number): EventRow | undefined {
     return this.rows.filter(row => row.kind === 'skip' && row.issue === issue && (row.outcome ?? '').startsWith(HOLD_WAITING)).sort(byRowOrder).at(-1);
   }
@@ -251,8 +256,13 @@ export type FakeMethod = keyof GithubClient | keyof PullsClient;
 export interface FakeGithubData {
   issues?: Record<number, Partial<GithubIssue>>;
   comments?: Record<number, GithubComment[]>;
-  /** What every search answers. */
+  /** What every search answers, unless `searchByQuery` is set. */
   search?: Partial<GithubIssue>[];
+  /**
+   * Answers a search from `issues` instead: the open ones that carry every `label:` the query
+   * names and none of its `-label:`, a name quoted or not, oldest first for `sort:created-asc`.
+   */
+  searchByQuery?: boolean;
   /** The open pull requests, oldest first; `openPullRequests` answers those of its base. */
   pullRequests?: Partial<GithubPullRequest>[];
   /** The check runs of each head, by its sha; a head it does not hold has none. */
@@ -368,7 +378,7 @@ export class FakeGithub implements GithubClient, PullsClient {
   }
 
   async search(query: string, pages = 1): Promise<GithubResult<GithubIssue[]>> {
-    return this.#answer('search', [query, pages], () => (this.#data.search ?? []).map(each => githubIssue(each)));
+    return this.#answer('search', [query, pages], () => (this.#data.searchByQuery ? this.#byQuery(query) : (this.#data.search ?? []).map(each => githubIssue(each))));
   }
 
   async openPullRequests(base: string): Promise<GithubResult<GithubPullRequest[]>> {
@@ -377,6 +387,18 @@ export class FakeGithub implements GithubClient, PullsClient {
 
   async checkRuns(sha: string): Promise<GithubResult<CheckRuns>> {
     return this.#answer('checkRuns', [sha], () => this.#data.checkRuns?.[sha] ?? {total: 0, runs: []});
+  }
+
+  /**
+   * The open issues of its data a query's labels select, as `searchByQuery` reads it.
+   * @param query - The query
+   * @returns The issues, oldest first when the query sorts so, else in the order of their numbers
+   */
+  #byQuery(query: string): GithubIssue[] {
+    const terms = [...query.matchAll(/(-?)label:(?:"([^"]*)"|(\S+))/g)].map(match => ({without: match[1] === '-', label: match[2] ?? match[3]}));
+    const found = Object.entries(this.#data.issues ?? {}).map(([number, fields]) => this.#held(Number(number), fields))
+      .filter(issue => issue.open && terms.every(term => issue.labels.includes(term.label) !== term.without));
+    return query.includes('sort:created-asc') ? found.sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : found;
   }
 
   /**

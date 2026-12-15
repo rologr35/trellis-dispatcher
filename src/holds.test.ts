@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
 import {HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING} from './events';
 import type {GithubComment} from './github/api';
-import {holdOf, type HoldContext, type IssueThread, namedGates, OUTCOME_UNTRUSTED, readThread} from './holds';
+import {holdOf, type HoldContext, holdRun, type IssueThread, namedGates, OUTCOME_UNTRUSTED, readThread} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
 import {FakeGithub, type FakeGithubData, githubIssue} from './testing';
@@ -224,6 +224,33 @@ describe('a hold that fails to write', () => {
     const ctx = contextOf({failing: {addLabel: 500}});
     ctx.notifier.send = async () => ({ok: false, error: 'down'});
     expect(await holdOf(thread('The plan.'), ctx)).toEqual({outcome: HOLD_NO_GATES, detail: 'addLabel 500 addLabel failed | alert failed: down'});
+  });
+});
+
+describe('holdRun', () => {
+  it('takes the run label off, puts the labels given and comments, in that order', async () => {
+    const ctx = contextOf();
+    expect(await holdRun(thread(PLAN), ctx, 'quota: 3 fires in 5 h', ['queued'], 'held')).toEqual({outcome: 'quota: 3 fires in 5 h'});
+    expect(ctx.github.calls).toEqual([
+      {method: 'removeLabel', args: [7, 'autonomy-run']},
+      {method: 'addLabel', args: [7, 'queued']},
+      {method: 'comment', args: [7, 'held']}
+    ]);
+  });
+
+  it('writes no comment when given none', async () => {
+    const ctx = contextOf();
+    expect(await holdRun(thread(PLAN), ctx, 'quota: 3 fires in 5 h', ['queued'])).toEqual({outcome: 'quota: 3 fires in 5 h'});
+    expect(ctx.github.calls.map(call => call.method)).toEqual(['removeLabel', 'addLabel']);
+    expect(ctx.notifier.sent).toEqual([]);
+  });
+
+  it('records a removal that failed first in its detail, alerted', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const ctx = contextOf({failing: {removeLabel: 500}});
+    const held = await holdRun(thread(PLAN), ctx, 'quota: 1 fires in 1 h', ['queued']);
+    expect(held.detail).toMatch(/^removeLabel 500/);
+    expect(ctx.notifier.sent).toHaveLength(1);
   });
 });
 

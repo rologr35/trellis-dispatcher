@@ -81,6 +81,34 @@ describe('FakeGithub', () => {
   });
 });
 
+describe('FakeGithub search', () => {
+  const issues = {
+    3: {labels: ['queued', 'M'], createdAt: '2026-12-03T00:00:00Z'},
+    1: {labels: ['queued', 'M'], createdAt: '2026-12-05T00:00:00Z'},
+    2: {labels: ['queued', 'autonomy-run'], createdAt: '2026-12-01T00:00:00Z'},
+    4: {labels: ['queued'], createdAt: '2026-12-02T00:00:00Z', open: false},
+    5: {labels: ['M'], createdAt: '2026-12-04T00:00:00Z'}
+  };
+
+  it('answers the search data as given without searchByQuery', async () => {
+    const github = new FakeGithub({issues, search: [{number: 9}]});
+    expect((await github.search('label:"queued"')).data?.map(each => each.number)).toEqual([9]);
+  });
+
+  it('answers by the labels of the query with searchByQuery, the open issues only, oldest first when it sorts so', async () => {
+    const github = new FakeGithub({issues, searchByQuery: true});
+    expect((await github.search('is:issue is:open label:"queued" -label:"autonomy-run" sort:created-asc')).data?.map(each => each.number)).toEqual([3, 1]);
+    expect((await github.search('is:issue is:open label:"queued" label:"autonomy-run"')).data?.map(each => each.number)).toEqual([2]);
+    expect((await github.search('is:issue is:open label:queued -label:M')).data?.map(each => each.number)).toEqual([2]);
+  });
+
+  it('answers the labels as the calls left them', async () => {
+    const github = new FakeGithub({issues, searchByQuery: true});
+    await github.removeLabel(3, 'queued');
+    expect((await github.search('is:issue is:open label:"queued" -label:"autonomy-run" sort:created-asc')).data?.map(each => each.number)).toEqual([1]);
+  });
+});
+
 describe('recordingFetch', () => {
   it('answers a real GithubApi from fixtures and records each URL and method', async () => {
     const fetch = recordingFetch([{method: 'GET', path: '/repos/owner/repo/issues/7', body: {number: 7, title: 'seven', state: 'open'}}]);

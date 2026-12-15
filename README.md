@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.4.0
+npm install github:rologr35/trellis-dispatcher#v0.5.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -67,6 +67,10 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 `noGates` says which words of a `Gates:` line name no gate, read as `amendmentHeading` is. Without it, the none words of the locale count (see [Holds](#holds)). A project whose own guard counts only `ninguno` gives `/^ninguno$/i`, so the core never fires a plan that guard holds.
 
 `merge` lets the core pick a ready pull request for `hooks.merge` to merge: `{base, classes, checks}`. Without it, the core reads no pull request and merges nothing. See [Merging a ready pull request](#merging-a-ready-pull-request).
+
+`quota` caps the fires of the routines of `routines.executor`: `{fires, windowHours}`, at most `fires` (whole, positive) in any `windowHours` (positive). Without it, there is no cap.
+
+`chain` turns on the continuous mode: `{label, maxInFlight}`. `label` queues an issue, and must differ from the run label, the human label, every not-ready label and every class label. `maxInFlight` (default 1, whole and positive) is how many executor fires may be open when the chain starts one. Without it, nothing is chained. See [The continuous mode and the quota](#the-continuous-mode-and-the-quota).
 
 `timings` set the cadence of the scheduled passes:
 
@@ -165,6 +169,35 @@ A person cancels a wait for a dependency, after which the core neither resumes n
 
 Either is logged as `wait withdrawn` and alerted; when that row cannot be written, the alert says the wait still stands. Putting the run label again starts over: if it is still on the issue after a stop mark, take it off first, since the core does not. On an issue whose run is open, either one closes that run only; a stop mark written after it cancels the wait.
 
+## The continuous mode and the quota
+
+**The quota.** With `quota`, a run label is held right before its fire, after the core's holds, `hooks.hold` and the `targets` check, when the fires of the executor routines started within the last `windowHours` reach `fires`. It is logged `quota: <n> fires in <h> h`:
+
+- without `chain`, the run label is taken off and a comment says to put it back once the window frees;
+- with `chain`, the run label is swapped for `chain.label`, with no comment, so the chain starts it once the window frees; but for a class of `labels.humanOnlyClasses`, which the chain never starts, it is taken off with the comment.
+
+A retry of a refused fire counts once it fires, but is not checked: its first fire was. The count is `EventStore.countFires`. A store of your own without it cannot count, so every run label under a quota is skipped as `quota unreadable`, with no write on GitHub, alerted once a day; the chain then moves nothing, and alerts the same, once a day.
+
+**The chain.** With `chain`, a person (or a routine of yours) queues an issue by putting `chain.label` on it. When a run ends (its report on `POST /runs/finish`, a stop mark, the run label taken off, its pull request opened or labelled as `pullRequest.closeOn` says) and on every cron tick, the core advances the chain. A report whose fire a GitHub event already closed does not advance it again. Each advance:
+
+1. It takes `chain.label` off any open issue that carries both it and the run label, as read now: a removal an earlier advance could not make.
+2. It stops when `maxInFlight` executor fires are open. A fire `sweepUnclosed` already alerted as dead is not counted.
+3. It stops when the quota is spent, or cannot be counted.
+4. It searches the queue, oldest first, leaving out the issues that carry the run label, the human label or a class of `labels.humanOnlyClasses`: those wait for a person. It reads the hits again in that order, and starts the first that still carries `chain.label`, not the run label, and that the run label would fire: open, unassigned, no not-ready label, one class with an executor routine. A hit that fails this stays queued and does not block the ones behind it.
+5. It puts the run label on, then takes `chain.label` off, so a failure between the two leaves both labels, which the next advance repairs. It logs `chained` under the ref `chain#<n>`, with no `issue`, so the row ends no wait for a dependency. A put that fails is logged `chain failed` and alerted once a day per issue; the issue stays queued.
+
+The run label's own delivery then fires the issue through the normal path: the brake, the read, the holds, the quota and `targets`. The label is put with the core's token, so the delivery's sender, and the routine `targets` picks, is that token's owner, as for `start: 'label'`.
+
+What to know:
+
+- The caps are soft by one per concurrent end. An issue the chain started is not counted in flight until its fire is logged, usually seconds; an end or a tick in that gap can start one more than `maxInFlight`, and two runs checking the quota at once can fire one past it. A refused fire holds no slot while the retry pass works on it.
+- Every end frees its slot, an `error` or a `noop` included, so a routine that fails at once spends the queue as fast as the quota allows. A run that died holds its slot until `sweepUnclosed` alerts it, after `timings.unclosedAfterHours`.
+- With `merge`, the slot frees when the run ends, not when its pull request merges: the next issue can start first.
+- A chained issue a hold stops (a dependency, a gate, `hooks.hold`) loses its run label, and leaves the queue: `start: 'label'` resumes a dependency hold, a person the rest. One `hooks.brake` skips, whose plan no trusted author wrote, or whose routine has no target, keeps the run label and leaves the queue too, as a person's run label does today. A brake that skips for a passing reason can put `chain.label` back itself.
+- A quota hold with `chain` whose removal of the run label fails is alerted as any hold write; the next advance then takes `chain.label` off, and a person takes the run label off.
+- To stop the chain, take `chain.label` off the queue, or `chain` out of the configuration. A stop mark or a run label taken off ends its run, which starts the next queued issue.
+- On a webhook or the finish route, an advance adds up to two searches and the reads of the hits to the answer. An advance that fails there is logged, and the answer stands.
+
 ## The scheduled passes
 
 `scheduled(env, deps, now)` runs one cron tick. `now` is the tick's moment (the template passes `controller.scheduledTime`). The core's passes run first, in this order:
@@ -177,7 +210,8 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
    - A refused retry asks `hooks.onFireRefused` and `hooks.deferRefused`, as a first fire does. A detail of `onFireRefused` logs the retry `retried` and ends it, unalerted. `deferRefused` answering true logs the retry `deferred`, unalerted, and spends no attempt; a first fire it defers stays `rejected`, since that is the outcome the pass lists. A deferred fire is retried on every tick, one row each, and a fire deferred at least once is given up, alerted once, on the last tick of `timings.retryWindowHours` if `maxRetries` has not come first. The store keeps listing such a fire for one more window, so a tick that finds it past its own (the last one was missed) gives it up instead of letting it drop. A fire whose ticks are all missed for that second window too (the cron down for a whole window) leaves the list unalerted.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
 5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
-6. `mergeReady`, only with `merge`: hands one ready pull request to `hooks.merge` (see [Merging a ready pull request](#merging-a-ready-pull-request)).
+6. `advanceChain`, only with `chain`: starts the next queued issue (see [The continuous mode and the quota](#the-continuous-mode-and-the-quota)).
+7. `mergeReady`, only with `merge`: hands one ready pull request to `hooks.merge` (see [Merging a ready pull request](#merging-a-ready-pull-request)).
 
 Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
 
@@ -355,9 +389,13 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `HOLD_PLAN` | `plan incomplete: ` |
 | `HOLD_NO_GATES_LINE` | `, no Gates line` |
 | `HOLD_NO_GATES` | `plan incomplete: 1 item, no Gates line` |
+| `HOLD_QUOTA` | `quota: ` |
+| `OUTCOME_QUOTA_UNREADABLE` | `quota unreadable` |
+| `OUTCOME_CHAINED` | `chained` |
+| `OUTCOME_CHAIN_FAILED` | `chain failed` |
 <!-- /outcomes -->
 
-`HOLD_WAITING`, `HOLD_GATE` and `HOLD_PLAN` are prefixes: the rest of the outcome names the dependencies, the gates, or what the plan lacks. `HOLD_NO_GATES_LINE` only ever ends an outcome, and `HOLD_NO_GATES` is a whole one. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
+`HOLD_WAITING`, `HOLD_GATE`, `HOLD_PLAN` and `HOLD_QUOTA` are prefixes: the rest of the outcome names the dependencies, the gates, what the plan lacks, or the quota. `HOLD_NO_GATES_LINE` only ever ends an outcome, and `HOLD_NO_GATES` is a whole one. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
 
 ## Testing
 
@@ -378,13 +416,29 @@ const response = await dispatcher.fetch(request, {GITHUB_WEBHOOK_SECRET: 'webhoo
 
 The core never merges by itself. It holds no merge token. Its GitHub clients have no call that merges, updates a branch, writes a variable, or talks GraphQL, so it cannot do any of those by construction. A suite drives every delivery, route and pass through the real clients and asserts that no request reached `/merge` or `/graphql`. With `merge` in the configuration, the core picks a pull request and your `hooks.merge` merges it, with your own token.
 
-It never starts an issue a person did not label. The only label it puts back itself is the run label of an issue it held for a dependency, and only when `start` is `label`.
+It never starts an issue nobody labelled. It puts the run label itself only on an issue it held for a dependency, when `start` is `label`, and, with `chain`, on an issue queued with `chain.label` by a person or by a routine of yours. Neither puts it on an issue of a class in `labels.humanOnlyClasses`, nor on one that carries the human label.
 
 It writes no comment about the state of a run beyond its holds and, with `sessionComment`, the session's link.
 
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.5.0
+
+No new migration.
+
+- `quota` caps the executor fires per window, and `chain` starts the next queued issue when a run ends (see [The continuous mode and the quota](#the-continuous-mode-and-the-quota)). The pass `advanceChain` runs with `chain`, after `labelUnblocked`.
+- `EventStore.countFires`, optional, counts the started fires of some routines since a moment. `D1EventStore` and `MemoryEventStore` implement it.
+- `holdRun` writes a hold (the run label off, labels on, an optional comment), exported from `trellis-dispatcher/holds`.
+- `FakeGithub` answers a search from its issues with `searchByQuery`.
+- `HOLD_QUOTA` (`quota: `), `OUTCOME_QUOTA_UNREADABLE` (`quota unreadable`), `OUTCOME_CHAINED` (`chained`) and `OUTCOME_CHAIN_FAILED` (`chain failed`).
+
+What a 0.4.0 consumer changes:
+
+- Nothing, without `quota` or `chain` in its configuration: no search is made and no new row is written.
+- An `EventStore` of its own still compiles; to use `quota` it adds `countFires`, or every run label under the quota is skipped.
+- A `Messages` or `Words` object built by hand, rather than by `messages(config)`, adds `quotaHold`, `quotaUnreadable` and `chainFailed`.
 
 ### 0.4.0
 

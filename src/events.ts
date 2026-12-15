@@ -67,6 +67,25 @@ export function releaseRef(issue: number): string {
   return `${UNBLOCK_DELIVERY_PREFIX}#${issue}`;
 }
 
+/** The prefix of the claim of a chained issue, `chain:<issue>:<moment>`, and of its daily alert, `chain:alert:<issue>:<day>`. */
+export const CHAIN_DELIVERY_PREFIX = 'chain:';
+
+/** An issue the chain put the run label on. */
+export const OUTCOME_CHAINED = 'chained';
+
+/** An issue the chain could not put the run label on, which stays queued. */
+export const OUTCOME_CHAIN_FAILED = 'chain failed';
+
+/**
+ * The `ref` of the rows the chain writes about an issue, with no `issue`, so that none of them ends
+ * its wait for a dependency, as `releaseRef` keeps a release's rows from ending it.
+ * @param issue - The issue
+ * @returns The ref
+ */
+export function chainRef(issue: number): string {
+  return `chain#${issue}`;
+}
+
 /** The delivery of the alert of a token GitHub refused. */
 export const INVALID_TOKEN_DELIVERY_PREFIX = 'invalid-token:';
 
@@ -84,6 +103,12 @@ export const REMOVE_LABEL_CALL = 'removeLabel';
 export function recordsKeptLabel(detail: string | null | undefined): boolean {
   return detail?.startsWith(`${REMOVE_LABEL_CALL} `) ?? false;
 }
+
+/** The outcome of a run held at the quota: `quota: <n> fires in <h> h`. */
+export const HOLD_QUOTA = 'quota: ';
+
+/** The outcome of a run skipped under a quota the store cannot count. */
+export const OUTCOME_QUOTA_UNREADABLE = 'quota unreadable';
 
 /** The outcome of a skip whose plan names a gate. */
 export const HOLD_GATE = 'hard gate: ';
@@ -280,6 +305,15 @@ export interface EventStore {
    * @returns Whether it did; false for an issue never held for a dependency
    */
   releaseTookLabel(issue: number): Promise<boolean>;
+  /**
+   * How many fires of some routines started strictly after a moment: the rows of kind `fire` and
+   * outcome `fired`, a retry's own row included (its refused fire is `retried` by then, so it counts
+   * once). Optional, so a store of a consumer's own still compiles; without it, a quota holds every run.
+   * @param routines - The routines
+   * @param since - The moment
+   * @returns The count
+   */
+  countFires?(routines: readonly string[], since: Date): Promise<number>;
 }
 
 /** A row of `events` as D1 answers it. */
@@ -575,5 +609,13 @@ export class D1EventStore implements EventStore {
       WHERE l.kind = 'skip' AND l.ref = ? AND l.outcome IN ('${OUTCOME_RELEASING}', '${OUTCOME_RELEASE_FAILED}')
       ORDER BY l.created_at DESC, l.id DESC LIMIT 1`).bind(issue, HOLD_WAITING, HOLD_WAITING, releaseRef(issue)).first<Pick<EventRow, 'outcome'>>();
     return row?.outcome === OUTCOME_RELEASING;
+  }
+
+  async countFires(routines: readonly string[], since: Date): Promise<number> {
+    if(routines.length === 0) return 0;
+    const row = await this.#db.prepare(`SELECT count(*) AS fires FROM events
+      WHERE kind = 'fire' AND outcome = '${OUTCOME_FIRED}' AND routine IN (${routines.map(() => '?').join(', ')}) AND created_at > ?`)
+      .bind(...routines, since.toISOString()).first<{fires: number;}>();
+    return row?.fires ?? 0;
   }
 }

@@ -74,11 +74,11 @@ export async function holdOf(thread: IssueThread, ctx: HoldContext): Promise<Hol
   const waiting = await openDependencies(thread, ctx);
   if(waiting.length > 0) {
     const named = waiting.map(each => `#${each}`);
-    return write(thread, ctx, `${HOLD_WAITING}${named.join(', ')}`, [], ctx.messages.dependencyWait(named));
+    return holdRun(thread, ctx, `${HOLD_WAITING}${named.join(', ')}`, [], ctx.messages.dependencyWait(named));
   }
   const gates = gatesOf(plan, ctx.config);
-  if(gates === null) return write(thread, ctx, HOLD_NO_GATES, [ctx.config.labels.notReady[0]], ctx.messages.planHold());
-  if(gates.length > 0) return write(thread, ctx, `${HOLD_GATE}${gates.join('; ')}`, [], ctx.messages.gateHold(gates));
+  if(gates === null) return holdRun(thread, ctx, HOLD_NO_GATES, [ctx.config.labels.notReady[0]], ctx.messages.planHold());
+  if(gates.length > 0) return holdRun(thread, ctx, `${HOLD_GATE}${gates.join('; ')}`, [], ctx.messages.gateHold(gates));
   return null;
 }
 
@@ -179,19 +179,20 @@ export async function openDependencies(thread: IssueThread, ctx: HoldContext): P
 }
 
 /**
- * Writes a hold on GitHub: the run label off, the labels given on, the comment.
+ * Writes a hold on GitHub: the run label off, the labels given on, the comment when there is one.
+ * The one writer of a hold: the core's holds and the quota's.
  * @param thread - The held issue
  * @param ctx - The client, the messages and the notifier
  * @param outcome - The outcome of the skip
  * @param labels - The labels to put
- * @param comment - The comment
+ * @param comment - The comment, if any
  * @returns The hold, with the failures and the alert's in its detail
  */
-async function write(thread: IssueThread, ctx: HoldContext, outcome: string, labels: readonly string[], comment: string): Promise<Hold> {
+export async function holdRun(thread: IssueThread, ctx: HoldContext, outcome: string, labels: readonly string[], comment?: string): Promise<Hold> {
   const issue = thread.issue.number;
   const results: [string, GithubResult<null>][] = [[REMOVE_LABEL_CALL, await ctx.github.removeLabel(issue, ctx.config.labels.run)]];
   for(const label of labels) results.push(['addLabel', await ctx.github.addLabel(issue, label)]);
-  results.push(['comment', await ctx.github.comment(issue, comment)]);
+  if(comment !== undefined) results.push(['comment', await ctx.github.comment(issue, comment)]);
   // A 404 taking the run label off is a label somebody took off meanwhile: the hold stands.
   // Its removal is written first, so its failure opens the detail, which `recordsKeptLabel` reads.
   const failures = results.filter(([call, result]) => !result.ok && !(call === REMOVE_LABEL_CALL && result.status === 404)).map(([call, result]) => `${call} ${failureOf(result)}`);
