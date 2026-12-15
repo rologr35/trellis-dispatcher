@@ -2192,8 +2192,8 @@ describe('scheduled: mergeReady', () => {
     expect(h.merge).not.toHaveBeenCalled();
   });
 
-  it('logs a then wait as merge waiting, unalerted, and spends the head', async () => {
-    const h = merging({merge: async () => ({ok: false, reason: 'branch updated', then: 'wait'})});
+  it('logs a next wait as merge waiting, unalerted, and spends the head', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: 'branch updated', next: 'wait'})});
     await h.tick();
     await h.tick();
     expect(h.merge).toHaveBeenCalledTimes(1);
@@ -2201,8 +2201,8 @@ describe('scheduled: mergeReady', () => {
     expect(h.notifier.sent).toEqual([]);
   });
 
-  it('logs a then retry as merge deferred, unalerted, and hands the same head again on the next tick', async () => {
-    const answers: MergeResult[] = [{ok: false, reason: '502 bad gateway', then: 'retry'}, {ok: true}];
+  it('logs a next retry as merge deferred, unalerted, and hands the same head again on the next tick', async () => {
+    const answers: MergeResult[] = [{ok: false, reason: '502 bad gateway', next: 'retry'}, {ok: true}];
     const h = merging({merge: async () => answers.shift() ?? {ok: true}});
     await h.tick();
     expect(mergeRows(h)).toEqual([expect.objectContaining({ref: 'pr#20', outcome: OUTCOME_MERGE_DEFERRED, detail: '#7: 502 bad gateway'})]);
@@ -2213,7 +2213,36 @@ describe('scheduled: mergeReady', () => {
     expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);
   });
 
-  it('alerts a then retry as a failure with a store that cannot claim a head again', async () => {
+  it('alerts a next retry as a failure with a store that cannot claim a head again', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: '502 bad gateway', next: 'retry'})});
+    Object.defineProperty(h.store, 'reclaim', {value: undefined});
+    await h.tick();
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+    expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_MERGE_FAILED, detail: '#7: 502 bad gateway'})]);
+    expect(h.notifier.sent).toEqual([messages(h.config).mergeFailed(20, 7, 'feat: x', '502 bad gateway')]);
+  });
+
+  it('still logs the deprecated then wait as merge waiting, unalerted, and spends the head', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: 'branch updated', then: 'wait'})});
+    await h.tick();
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+    expect(mergeRows(h)).toEqual([expect.objectContaining({ref: 'pr#20', outcome: OUTCOME_MERGE_WAITING, detail: '#7: branch updated'})]);
+    expect(h.notifier.sent).toEqual([]);
+  });
+
+  it('still logs the deprecated then retry as merge deferred, and hands the same head again on the next tick', async () => {
+    const answers: MergeResult[] = [{ok: false, reason: '502 bad gateway', then: 'retry'}, {ok: true}];
+    const h = merging({merge: async () => answers.shift() ?? {ok: true}});
+    await h.tick();
+    expect(mergeRows(h)).toEqual([expect.objectContaining({ref: 'pr#20', outcome: OUTCOME_MERGE_DEFERRED, detail: '#7: 502 bad gateway'})]);
+    expect(h.notifier.sent).toEqual([]);
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(2);
+  });
+
+  it('alerts the deprecated then retry as a failure with a store that cannot claim a head again', async () => {
     const h = merging({merge: async () => ({ok: false, reason: '502 bad gateway', then: 'retry'})});
     Object.defineProperty(h.store, 'reclaim', {value: undefined});
     await h.tick();
@@ -2223,8 +2252,24 @@ describe('scheduled: mergeReady', () => {
     expect(h.notifier.sent).toEqual([messages(h.config).mergeFailed(20, 7, 'feat: x', '502 bad gateway')]);
   });
 
-  it('reads a then on a merge that went through as the merge', async () => {
-    const h = merging({merge: async () => ({ok: true, then: 'wait'} as unknown as MergeResult)});
+  it('reads next over then when both are given and differ', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: 'branch updated', next: 'wait', then: 'retry'})});
+    await h.tick();
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+    expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_MERGE_WAITING})]);
+    expect(h.notifier.sent).toEqual([]);
+  });
+
+  it('alerts a refusal whose next is unknown, without falling back to then', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: 'odd', next: 'bogus', then: 'wait'} as unknown as MergeResult)});
+    await h.tick();
+    expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_MERGE_FAILED, detail: '#7: odd'})]);
+    expect(h.notifier.sent).toEqual([messages(h.config).mergeFailed(20, 7, 'feat: x', 'odd')]);
+  });
+
+  it.each(['next', 'then'])('reads a %s on a merge that went through as the merge', async key => {
+    const h = merging({merge: async () => ({ok: true, [key]: 'wait'} as unknown as MergeResult)});
     await h.tick();
     expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_AUTO_MERGED})]);
     expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);

@@ -245,7 +245,7 @@ Then come `hooks.passes`, in the order they are registered. `advanceChain` and `
 | `onLabelClose` | A pull request labelled `closeOn.label` that closes a fire, with that fire, before the finish alert: a text ends the alert. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `mergeVeto` | A pull request the rule of the merge accepts, before `merge`: a reason leaves it to a person. |
-| `merge` | The merge of the pull request the core picked, with your own token: `{ok: true}`, or `{ok: false, reason, then?}`. Required with `merge` in the configuration. |
+| `merge` | The merge of the pull request the core picked, with your own token: `{ok: true}`, or `{ok: false, reason, next?}`. Required with `merge` in the configuration. |
 | `chainQueue` | Each advance of the chain, once a slot is free and the quota allows: the entries to try first, as `{issue, release?}[]`, before the core's search. See [The continuous mode and the quota](#the-continuous-mode-and-the-quota). |
 | `chainBrake` | Each start of the chain, once an issue is picked and before any write: a reason starts nothing on that advance. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`, and the names `'advanceChain'` and `'mergeReady'` to place those core passes among them. |
@@ -364,14 +364,16 @@ On each tick, the pass `mergeReady` lists the open pull requests into `base`, ol
 5. its body matches the mark of its class, if the class has one;
 6. `hooks.mergeVeto`, if given, answers null. A reason leaves it to a person with no row, and the next tick reads it again. A veto that throws is logged and counts as a veto.
 
-The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge` as a `MergeCandidate` (`pull`, `thread`, `checks`, `issueClass`), and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is logged as a `skip` with ref `pr#<pull>`: `auto-merged` and `merge failed` (with the reason) are alerted, `merge waiting` and `merge deferred` are not (see `then` below). A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
+The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge` as a `MergeCandidate` (`pull`, `thread`, `checks`, `issueClass`), and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is logged as a `skip` with ref `pr#<pull>`: `auto-merged` and `merge failed` (with the reason) are alerted, `merge waiting` and `merge deferred` are not (see `next` below). A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
 
-Each head is tried once. A refusal is alerted and not tried again on that head; a push makes a new head. A refusal can say what follows with `then`:
+Each head is tried once. A refusal is alerted and not tried again on that head; a push makes a new head. A refusal can say what follows with `next`:
 
-- `{ok: false, reason, then: 'wait'}`: the hook took a step short of a merge that is no failure, such as updating a branch behind its base, whose new head is a new attempt. It is logged `merge waiting` with the reason, not alerted, and the head is spent.
-- `{ok: false, reason, then: 'retry'}`: a failure on the way, such as no answer or a 5xx. It is logged `merge deferred`, not alerted, and the same head is handed to the hook again on the next tick, claimed again through `EventStore.reclaim`. A store of your own without `reclaim` alerts it and logs it `merge failed`, as without `then`. There is no cap: a head that keeps answering `retry` is tried on every tick, one row each, and holds the pull requests behind it, so a hook that judges the failure lasting answers without `then`.
+- `{ok: false, reason, next: 'wait'}`: the hook took a step short of a merge that is no failure, such as updating a branch behind its base, whose new head is a new attempt. It is logged `merge waiting` with the reason, not alerted, and the head is spent.
+- `{ok: false, reason, next: 'retry'}`: a failure on the way, such as no answer or a 5xx. It is logged `merge deferred`, not alerted, and the same head is handed to the hook again on the next tick, claimed again through `EventStore.reclaim`. A store of your own without `reclaim` alerts it and logs it `merge failed`, as without `next`. There is no cap: a head that keeps answering `retry` is tried on every tick, one row each, and holds the pull requests behind it, so a hook that judges the failure lasting answers without `next`.
 
-`then` on an `ok: true` answer is ignored. A base that asks for an up-to-date branch fails the merge of a pull request left behind by an earlier one: `hooks.merge` updates the branch itself and answers `then: 'wait'`, or a person does.
+`next` on an `ok: true` answer is ignored. A base that asks for an up-to-date branch fails the merge of a pull request left behind by an earlier one: `hooks.merge` updates the branch itself and answers `next: 'wait'`, or a person does.
+
+`then` is the deprecated alias of `next`, with the same values and the same reading. A key named `then` makes the answer a thenable, which `unicorn/no-thenable` refuses, so a consumer whose lint keeps that rule writes `next`. An answer that carries both reads `next`, even when they differ (`{next: 'retry', then: 'wait'}` is a retry), and even when `next` is not `wait` or `retry`: that refusal is alerted, and `then` is not consulted. `next: undefined` leaves `then` to be read. `mergeNext(result)` of `trellis-dispatcher/merge` is that one reading. `then` goes in a later major release.
 
 ```ts
 async merge(candidate, ctx) {
@@ -381,14 +383,14 @@ async merge(candidate, ctx) {
   });
   const {number, headSha} = candidate.pull;
   const compared = await api(`/compare/main...${headSha}`);
-  if(!compared.ok) return {ok: false, reason: `compare ${compared.status}`, then: compared.status >= 500 ? 'retry' : undefined};
+  if(!compared.ok) return {ok: false, reason: `compare ${compared.status}`, next: compared.status >= 500 ? 'retry' : undefined};
   const {behind_by: behind} = await compared.json() as {behind_by: number;};
   const response = behind > 0
     ? await api(`/pulls/${number}/update-branch`, {method: 'PUT', body: JSON.stringify({expected_head_sha: headSha})})
     : await api(`/pulls/${number}/merge`, {method: 'PUT', body: JSON.stringify({sha: headSha, merge_method: 'merge'})});
-  if(response.status >= 500) return {ok: false, reason: `${response.status}`, then: 'retry'};
+  if(response.status >= 500) return {ok: false, reason: `${response.status}`, next: 'retry'};
   if(!response.ok) return {ok: false, reason: `${response.status} ${(await response.text()).slice(0, 200)}`};
-  return behind > 0 ? {ok: false, reason: `branch updated, ${behind} behind`, then: 'wait'} : {ok: true};
+  return behind > 0 ? {ok: false, reason: `branch updated, ${behind} behind`, next: 'wait'} : {ok: true};
 }
 ```
 
@@ -517,7 +519,7 @@ No new migration.
 - `merge.workflow`: the checks read as the jobs of one workflow's run on the head, through the Actions API, a run cancelled by concurrency or skipped by another event passed over. The token needs actions read for it.
 - `merge.label`: a label the pull request must carry, checked before any read.
 - `merge.candidates`: how many pull requests one tick reads, up to `MERGE_LOOKUPS`.
-- `hooks.merge` may answer `then: 'wait'` (`merge waiting`, unalerted, the head spent) or `then: 'retry'` (`merge deferred`, unalerted, the head tried again on the next tick), with `OUTCOME_MERGE_WAITING` and `OUTCOME_MERGE_DEFERRED`.
+- `hooks.merge` may answer `next: 'wait'` (`merge waiting`, unalerted, the head spent) or `next: 'retry'` (`merge deferred`, unalerted, the head tried again on the next tick), with `OUTCOME_MERGE_WAITING` and `OUTCOME_MERGE_DEFERRED`.
 - `EventStore.reclaim`, optional, claims a `merge deferred` head again.
 - `GithubPulls.workflowRuns` and `workflowJobs`, two reads; `PullsClient` takes them as optional.
 - `hooks.passes` may name `'advanceChain'` and `'mergeReady'` to place them among your own passes (`MovablePass`).
