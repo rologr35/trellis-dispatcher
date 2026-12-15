@@ -2674,6 +2674,38 @@ describe('the chain', () => {
       expect(h.store.rows.filter(row => row.issue === 9)).toEqual([]);
     });
 
+    it('releases nothing when the chain label it read is already gone', async () => {
+      const issues = {...structuredClone(HELD), 9: held('2026-12-03T00:00:00Z', {assigned: true, assignees: ['alice']})};
+      const h = await chained({chain: FIRE, github: {issues, searchByQuery: true}, hooks: {chainQueue: async () => [{issue: 9, release: ['alice']}]}});
+      vi.spyOn(h.github, 'removeLabel').mockResolvedValueOnce({ok: false, status: 404, error: 'Label does not exist'});
+      await h.post('/runs/finish', FINISH_7);
+      expect(h.github.calls.filter(call => call.method === 'removeAssignees')).toEqual([]);
+      expect(h.store.rows.find(row => row.delivery_id?.startsWith(`${CHAIN_DELIVERY_PREFIX}9:`))?.outcome).toBe(OUTCOME_CHAIN_TAKEN);
+    });
+
+    it('asks hooks.brake again when the class changed between the pick and the start', async () => {
+      const issues = {...structuredClone(HELD), 9: held('2026-12-03T00:00:00Z', {assigned: true, assignees: ['alice']})};
+      const brake = async (labeled: LabeledIssue) => labeled.classes.includes('S') ? 'S is braked' : null;
+      const h = await chained({chain: FIRE, github: {issues, searchByQuery: true}, hooks: {brake, chainQueue: async () => [{issue: 9, release: ['alice']}]}});
+      const release = h.github.removeAssignees.bind(h.github);
+      vi.spyOn(h.github, 'removeAssignees').mockImplementation(async (issue, logins) => {
+        await h.github.removeLabel(issue, 'M');
+        await h.github.addLabel(issue, 'S');
+        return release(issue, logins);
+      });
+      await h.post('/runs/finish', FINISH_7);
+      expect(fired(h)).toEqual([]);
+      expect(h.store.rows.find(row => row.delivery_id?.startsWith(`${CHAIN_DELIVERY_PREFIX}9:`))).toMatchObject({kind: 'skip', issue: 9, outcome: 'S is braked'});
+    });
+
+    it('shows hooks.brake at the pick the issue as the start fires it: released, without the chain label', async () => {
+      const issues = {...structuredClone(HELD), 9: held('2026-12-03T00:00:00Z', {assigned: true, assignees: ['alice']})};
+      const brake = async (labeled: LabeledIssue) => labeled.assigned || labeled.labels.includes('queued') ? 'claimed or queued' : null;
+      const h = await chained({chain: FIRE, github: {issues, searchByQuery: true}, hooks: {brake, chainQueue: async () => [{issue: 9, release: ['alice']}]}});
+      await h.post('/runs/finish', FINISH_7);
+      expect(h.store.rows.find(row => row.kind === 'fire' && row.issue === 9)).toMatchObject({outcome: OUTCOME_FIRED});
+    });
+
     it('records a release that failed as chain failed, alerted, and starts nothing', async () => {
       const issues = {...structuredClone(HELD), 9: held('2026-12-03T00:00:00Z', {assigned: true, assignees: ['alice']})};
       const h = await chained({chain: FIRE, github: {issues, searchByQuery: true, failing: {removeAssignees: 500}}, hooks: {chainQueue: async () => [{issue: 9, release: ['alice']}]}});
@@ -2681,7 +2713,7 @@ describe('the chain', () => {
       expect(fired(h)).toEqual([]);
       expect(h.store.rows.find(row => row.outcome === OUTCOME_CHAIN_FAILED)).toMatchObject({kind: 'skip', issue: null, ref: chainRef(9), detail: 'removeAssignees 500 removeAssignees failed'});
       expect(h.notifier.sent).toContain(messages(h.config).chainStartFailed({issue: 9}, 'removeAssignees 500 removeAssignees failed'));
-      expect((await h.github.issue(9)).data?.labels).toEqual(['queued', 'autonomy-run', 'M']);
+      expect((await h.github.issue(9)).data?.labels.slice().sort()).toEqual(['M', 'autonomy-run', 'queued']);
     });
 
     it('with label, starts no entry whose issue a release would leave unassigned', async () => {

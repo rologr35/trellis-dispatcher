@@ -467,10 +467,10 @@ async function tookKeptLabel(issue: number, store: EventStore): Promise<boolean>
  * @param deliveryId - The claimed delivery
  * @param ctx - The context
  * @param hooks - The hooks
- * @param options - `chained`: a start of the chain, whose pick asked `hooks.brake` already
+ * @param options - `chained`: a start of the chain, whose pick asked `hooks.brake` already, with the class it judged
  * @returns The answer
  */
-async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks, options: {chained?: boolean;} = {}): Promise<Response> {
+async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hooks: DispatcherHooks, options: {chained?: {issueClass: string | undefined;};} = {}): Promise<Response> {
   const subject = {issue: labeled.issue};
   const decision = decide(labeled, ctx.config);
   if(!decision.fire) return notReadyAfter(await skip(deliveryId, {...subject, issueClass: decision.issueClass, outcome: decision.reason}, ctx), decision, labeled, ctx, hooks);
@@ -489,7 +489,7 @@ async function runLabel(labeled: LabeledIssue, deliveryId: string, ctx: Ctx, hoo
     return notReadyAfter(await skip(deliveryId, {...subject, issueClass: fresh.issueClass, outcome: fresh.reason}, ctx), fresh, now, ctx, hooks);
   }
   const {issueClass, routine} = fresh;
-  if(issueClass !== decision.issueClass) {
+  if(issueClass !== (options.chained ? options.chained.issueClass : decision.issueClass)) {
     // The brake judged the delivery's class: the one that would fire now is put to it too.
     const rebraked = await hooks.brake?.({...labeled, labels: read.thread.issue.labels, classes: [issueClass]}, ctx) ?? null;
     if(rebraked !== null) return skip(deliveryId, {...subject, issueClass, outcome: rebraked}, ctx);
@@ -1194,7 +1194,7 @@ async function advanceChain(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promis
     const read = await github.issue(entry.issue);
     if(read.invalidCredential) return invalidToken(ctx, now);
     if(!read.ok || !read.data || !startable(read.data, config, entry)) continue;
-    if(fires && ((await store.fireStatus({routines, issue: entry.issue})).open || await labelBraked(read.data, ctx, hooks))) continue;
+    if(fires && ((await store.fireStatus({routines, issue: entry.issue})).open || await labelBraked(startView(read.data, config, entry.release), ctx, hooks))) continue;
     if(await chainBraked(entry.issue, ctx, now, hooks)) return;
     return fires ? startFired(entry, read.data, ctx, github, now, hooks) : startChained(entry.issue, ctx, github, now);
   }
@@ -1261,7 +1261,7 @@ interface QueuedEntry extends ChainEntry {
  * Whether `hooks.brake` refuses an issue a chain that starts by firing picked, as it would its run
  * label's delivery: asked at the pick, before any write, so a refused issue keeps its labels and the
  * next entry is tried. One that throws is logged and counts as a refusal.
- * @param read - The issue as the pick read it
+ * @param read - The issue as its start will fire it (`startView`)
  * @param ctx - The context
  * @param hooks - The hooks
  * @returns Whether it refuses
@@ -1317,9 +1317,22 @@ function startable(read: GithubIssue, config: DispatcherConfig, from: {listed: b
   if(!config.chain || read.pull || (from.listed && !read.labels.includes(config.chain.label))) return false;
   if(read.labels.some(label => config.labels.humanOnlyClasses.includes(label))) return false;
   if(config.chain.startBy !== 'fire') return !read.labels.includes(run) && decideRead({...read, labels: [...read.labels, run]}, config).fire;
-  const released = releasedOf(read, from.release);
+  return decideRead(startView(read, config, from.release), config).fire;
+}
+
+/**
+ * An issue a chain that starts by firing picked, as its start will fire it: without `chain.label`,
+ * which the start takes off, and unassigned when every assignee is among the logins its entry releases.
+ * @param read - The issue as the pick read it
+ * @param config - The configuration, with its chain
+ * @param release - The logins its entry releases
+ * @returns The issue as the start sees it
+ */
+function startView(read: GithubIssue, config: DispatcherConfig, release: readonly string[] | undefined): GithubIssue {
+  const released = releasedOf(read, release);
   const unclaimed = read.assigned && released.length > 0 && released.length === read.assignees.length;
-  return decideRead(unclaimed ? {...read, assigned: false} : read, config).fire;
+  const labels = read.labels.filter(label => label !== config.chain?.label);
+  return {...read, labels, ...unclaimed ? {assigned: false} : {}};
 }
 
 /**
@@ -1361,12 +1374,13 @@ async function startChained(issue: number, ctx: Ctx, github: GithubClient, now: 
 }
 
 /**
- * Starts a queued issue that carries the run label by firing it, under a claim of its own: the
- * logins its entry releases taken off and the issue read again, the chain label taken off, then the
- * run label's path on the issue as last read, with no sender and no `hooks.brake` (`chainBrake` was
- * asked), so its row (`fire` or `skip`) carries the issue under the claim. A release, a read or a
- * chain label's removal that fails is logged `chain failed` and alerted once a day, and fires
- * nothing: the chain label left on, the queue would list the issue again and fire it twice.
+ * Starts a queued issue that carries the run label by firing it, under a claim of its own: the chain
+ * label taken off, the logins its entry releases taken off and the issue read again, then the run
+ * label's path on the issue as last read, with no sender and `hooks.brake` asked again only for a
+ * class other than the one the pick judged, so its row (`fire` or `skip`) carries the issue under the
+ * claim. A chain label already gone (a 404) stops it before any write, logged `chain taken`. A
+ * release, a read or a chain label's removal that fails is logged `chain failed`, alerted once a
+ * day, and fires nothing: the chain label left on, the queue would list the issue again and fire it twice.
  * @param entry - The entry, with the logins it releases
  * @param read - The issue as the pick read it
  * @param ctx - The context
@@ -1379,11 +1393,25 @@ async function startFired(entry: ChainEntry, read: GithubIssue, ctx: Ctx, github
   const label = ctx.config.chain?.label ?? '';
   const deliveryId = `${CHAIN_DELIVERY_PREFIX}${issue}:${now.toISOString()}`;
   if(!await ctx.deps.store.claim(deliveryId)) return;
+  let unqueued = false;
   const failed = async (failure: string, invalid = false): Promise<void> => {
+    if(unqueued) {
+      // The issue is left as it was: the chain label the start took off goes back on.
+      const restored = await github.addLabel(issue, label);
+      if(!restored.ok) console.error(`advanceChain: putting ${label} back on #${issue} failed: ${failureOf(restored)}`);
+    }
     await record(deliveryId, {kind: 'skip', ref: chainRef(issue), outcome: OUTCOME_CHAIN_FAILED, detail: failure}, ctx);
     await alertOnce(ctx, `${CHAIN_DELIVERY_PREFIX}alert:${issue}:${now.toISOString().slice(0, 10)}`, ctx.messages.chainStartFailed({issue}, failure));
     if(invalid) await invalidToken(ctx, now);
   };
+  if(read.labels.includes(label)) {
+    // A 404 is a chain label gone since the read, before any write: another start took the issue, or
+    // a person unqueued it. Either way this start stops.
+    const removed = await github.removeLabel(issue, label);
+    if(!removed.ok && removed.status === 404) return void await record(deliveryId, {kind: 'skip', ref: chainRef(issue), outcome: OUTCOME_CHAIN_TAKEN}, ctx);
+    if(!removed.ok) return failed(`${REMOVE_LABEL_CALL} ${failureOf(removed)}`, removed.invalidCredential);
+    unqueued = true;
+  }
   let current = read;
   const released = releasedOf(read, entry.release);
   if(released.length > 0) {
@@ -1394,13 +1422,8 @@ async function startFired(entry: ChainEntry, read: GithubIssue, ctx: Ctx, github
     if(!again.ok || !again.data) return failed(`issue ${failureOf(again)}`, again.invalidCredential);
     current = again.data;
   }
-  if(current.labels.includes(label)) {
-    // A 404 is a chain label another start took off since the read: that start fires the issue.
-    const removed = await github.removeLabel(issue, label);
-    if(!removed.ok && removed.status === 404) return void await record(deliveryId, {kind: 'skip', ref: chainRef(issue), outcome: OUTCOME_CHAIN_TAKEN}, ctx);
-    if(!removed.ok) return failed(`${REMOVE_LABEL_CALL} ${failureOf(removed)}`, removed.invalidCredential);
-  }
-  await runLabel(labeledOf({...current, labels: current.labels.filter(each => each !== label)}, ctx.config), deliveryId, ctx, hooks, {chained: true});
+  const judged = decideRead(startView(read, ctx.config, entry.release), ctx.config).issueClass;
+  await runLabel(labeledOf({...current, labels: current.labels.filter(each => each !== label)}, ctx.config), deliveryId, ctx, hooks, {chained: {issueClass: judged}});
 }
 
 /**
