@@ -23,15 +23,25 @@ export const consoleNotifier: Notifier = {
 };
 
 /**
- * The detail a row keeps, with the alert's failure appended when there was one.
+ * The detail a row keeps, with the alert's failure appended when there was one. An alert sent after
+ * the answer (`afterAnswer`) never has one: its failure is only logged.
  * @param detail - The row's own detail
  * @param result - How the alert went
  * @returns The detail to store
  */
 export function withNotifyFailure(detail: string | undefined, result: NotifyResult): string | undefined {
   if(result.ok) return detail;
-  const failure = `alert failed: ${result.error ?? 'unknown'}`;
+  const failure = alertFailure(result);
   return detail ? `${detail} | ${failure}` : failure;
+}
+
+/**
+ * The one text of an alert that did not go out, for a row and for the log.
+ * @param result - How the alert went
+ * @returns `alert failed: <why>`
+ */
+export function alertFailure(result: NotifyResult): string {
+  return `alert failed: ${result.error ?? 'unknown'}`;
 }
 
 /**
@@ -39,7 +49,7 @@ export function withNotifyFailure(detail: string | undefined, result: NotifyResu
  * @param result - How the alert went
  */
 export function logFailedAlert(result: NotifyResult): void {
-  if(!result.ok) console.error(`alert failed: ${result.error ?? 'unknown'}`);
+  if(!result.ok) console.error(alertFailure(result));
 }
 
 /**
@@ -59,7 +69,7 @@ export function afterAnswer(notifier: Notifier, waitUntil: (promise: Promise<unk
         try {
           logFailedAlert(await notifier.send(message));
         } catch(err) {
-          console.error(`alert failed: ${String(err)}`);
+          logFailedAlert({ok: false, error: String(err)});
         }
       });
       waitUntil(chain);

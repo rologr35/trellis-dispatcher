@@ -7,7 +7,7 @@ import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type
 import {holdOf, holdRun, type IssueThread, openDependencies, readThread} from './holds';
 import {checksState, MERGE_CANDIDATES, MERGE_LOOKUPS, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
-import {afterAnswer, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
+import {afterAnswer, alertFailure, consoleNotifier, logFailedAlert, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
 import {HOUR_MS, MINUTE_MS} from './time';
 
@@ -60,6 +60,12 @@ export interface Ctx {
   /** Null without a token. */
   github: GithubClient | null;
   notifier: Notifier;
+  /**
+   * Set on the context of a GitHub delivery when `deps.waitUntil` is given: the notifier the core's own
+   * alerts go through, which answers `{ok: true}` before the send. `notifier` stays the real one, so a
+   * hook that reads the result of its own `ctx.notifier.send` reads what the transport answered.
+   */
+  alerts?: Notifier;
   messages: Messages;
 }
 
@@ -250,7 +256,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
   const notifier = options.notifier ?? consoleNotifier;
   const catalogue = messages(config);
   const routes: Readonly<Record<string, (request: Request, ctx: Ctx) => Promise<Response>>> = {
-    '/github': (request, ctx) => handleGithub(request, ctx.deps.waitUntil ? {...ctx, notifier: afterAnswer(ctx.notifier, ctx.deps.waitUntil)} : ctx, hooks),
+    '/github': (request, ctx) => handleGithub(request, ctx.deps.waitUntil ? {...ctx, alerts: afterAnswer(ctx.notifier, ctx.deps.waitUntil)} : ctx, hooks),
     '/runs/finish': (request, ctx) => handleFinish(request, ctx, hooks),
     '/runs/waiting': (request, ctx) => handleWaiting(request, ctx)
   };
@@ -589,7 +595,7 @@ async function sessionComment(subject: Subject, sessionUrl: string | undefined, 
  * @param deliveryId - The claimed delivery
  * @param event - The skip, without its kind
  * @param ctx - The context
- * @param alert - The alert to send first, if any
+ * @param alert - The alert to send first, if any; its failure goes in the row's detail unless the alert is sent after the answer
  * @param subject - What an alert of a failed write names, when the row does not carry it
  * @returns 200 with the reason
  */
@@ -1056,7 +1062,7 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     const reason = verdict.act === 'human' ? verdict.reason : ctx.messages.personStarts;
     const alert = await notify(ctx, ctx.messages.unblocked({issue}, thread.issue.title, reason));
     if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
-    else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
+    else await failed(alertFailure(alert));
   });
 }
 
@@ -1446,13 +1452,14 @@ async function written(write: () => Promise<void>, what: string, event: Dispatch
 }
 
 /**
- * Sends an alert, logging a failure.
+ * Sends an alert, logging a failure. On a GitHub delivery with `deps.waitUntil` the send happens after
+ * the answer: the result is then `{ok: true}`, and a failure is only logged, so the row keeps no trace of it.
  * @param ctx - The context
  * @param message - The alert
  * @returns How it went
  */
 async function notify(ctx: Ctx, message: string): Promise<NotifyResult> {
-  const result = await ctx.notifier.send(message);
+  const result = await (ctx.alerts ?? ctx.notifier).send(message);
   logFailedAlert(result);
   return result;
 }

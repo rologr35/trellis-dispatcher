@@ -829,6 +829,18 @@ describe('alerts after the answer', () => {
     expect(h.store.rows.find(row => row.outcome === 'merged')?.detail).toContain('failed #3: close 500 close failed | alert failed: down');
   });
 
+  it('leaves a hook the real notifier, which answers what the transport answered', async () => {
+    const answers: boolean[] = [];
+    const h = harness({waitUntil: true, hooks: {issueEvent: async (_delivery, ctx) => {
+      answers.push((await ctx.notifier.send('from the hook')).ok);
+      return null;
+    }}});
+    h.notifier.result = {ok: false, error: 'down'};
+    await h.send('issue_comment', comment('a comment that is no stop mark'));
+    expect(answers).toEqual([false]);
+    expect(h.background).toEqual([]);
+  });
+
   it('keeps /runs/waiting and /runs/finish awaiting their alerts', async () => {
     const h = await started({waitUntil: true});
     await h.settle();

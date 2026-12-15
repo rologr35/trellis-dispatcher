@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.6.0
+npm install github:rologr35/trellis-dispatcher#v0.6.1
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -263,7 +263,7 @@ A text over Telegram's 4096 characters is cut, ending with `…`. Each send wait
 
 Where the failure shows depends on `deps.waitUntil`, the Worker's `ctx.waitUntil` bound (`ctx.waitUntil.bind(ctx)`; the template passes it from `fetch`):
 
-- With it, the alerts of a GitHub delivery (`/github`) go after the answer, one after another in the order the core sent them, kept alive by `waitUntil` (Cloudflare gives it up to 30 s). A Telegram that hangs cannot hold the answer past GitHub's 10 s, so the delivery's claim completes and its row is written. A send that fails is only logged (`alert failed: telegram <status> <description>`): the row of a webhook decision no longer keeps it in its detail, since the row is written before the send ends. An alert still in flight when the runtime ends the request's background work is lost.
+- With it, the alerts of a GitHub delivery (`/github`) go after the answer, one after another in the order the core sent them, kept alive by `waitUntil` (Cloudflare gives it up to 30 s). A Telegram that hangs cannot hold the answer past GitHub's 10 s, so the delivery's claim completes and its row is written. A send that fails is only logged (`alert failed: telegram <status> <description>`): the row of a webhook decision no longer keeps it in its detail, since the row is written before the send ends. The alerts of one request go one after another, each at most 5 s with Telegram, so about six alerts that all hang fit in those 30 s; an alert still in flight when the runtime ends the request's background work is lost. A hook's own `ctx.notifier.send` still answers what the transport answered, and the one alert of a dependency-hold write that failed is still awaited, since its row keeps the result.
 - Without it (a test, another runtime), every alert is awaited and the row keeps `alert failed: …` in its detail, as in 0.6.0. A delivery that sends two alerts or more while Telegram hangs can then outlast GitHub's 10 s: GitHub marks it failed, the Worker may stop partway, the claim stays pending until the sweep expires it, and a redelivery is answered as a duplicate.
 - The cron passes and the `/runs/finish` and `/runs/waiting` routes always await their alerts: a cron has no 10 s bound, and `/runs/waiting` answers 502 when its alert fails.
 
