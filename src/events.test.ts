@@ -452,6 +452,30 @@ describe.each(STORES)('%s', (_name, open) => {
     });
   });
 
+  describe('countFires', () => {
+    it('counts the started fires of the routines given, strictly after the moment, a retry once', async () => {
+      const count = store.countFires?.bind(store);
+      if(!count) throw new Error('the store has no countFires');
+      await store.append(fire());
+      await store.append(fire({routine: 'run-s', issue: 8}));
+      await store.append(fire({ref: 'pr#3', issue: undefined}));
+      await store.append(fire({outcome: OUTCOME_REJECTED}));
+      await store.append(fire({outcome: OUTCOME_RETRIED}));
+      await store.append(fire({routine: 'other'}));
+      await store.append({kind: 'skip', issue: 7, routine: 'run-m', outcome: OUTCOME_FIRED});
+      await store.append(finish());
+      expect(await count(['run-m', 'run-s'], EARLIER())).toBe(3);
+      expect(await count(['run-s'], EARLIER())).toBe(1);
+      expect(await count([], EARLIER())).toBe(0);
+      expect(await count(['run-m', 'run-s'], LATER())).toBe(0);
+      const at = (await rows()).find(row => row.routine === 'run-s')?.created_at ?? '';
+      await backdate(MINUTE_MS);
+      const moved = Date.parse(at) - MINUTE_MS;
+      expect(await count(['run-s'], new Date(moved - 1))).toBe(1);
+      expect(await count(['run-s'], new Date(moved))).toBe(0);
+    });
+  });
+
   describe('releaseTookLabel', () => {
     const wait = (issue: number) => store.append({kind: 'skip', issue, outcome: `${HOLD_WAITING}#6`, detail: 'removeLabel 500 busy'});
     const row = (issue: number, outcome: string) => store.append({kind: 'skip', ref: releaseRef(issue), outcome});
