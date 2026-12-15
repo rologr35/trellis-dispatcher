@@ -1,10 +1,11 @@
 import {type DispatcherConfig, isRoutineName, isTrusted, NAME_LENGTH, type Target} from './config';
 import {dependencyVerdict, notReadyLabel, REASONS} from './dependencies';
-import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
+import {CLOSE_DELIVERY_PREFIX, type DispatchEvent, type RejectedFire, type EventStore, type FireQuery, INVALID_TOKEN_DELIVERY_PREFIX, MERGE_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_FIRED, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, PULL_REF_PREFIX, releaseRef, REMOVE_LABEL_CALL, RETRY_DELIVERY_PREFIX, UNBLOCK_DELIVERY_PREFIX, type UnclosedFire} from './events';
 import {cloudSession, fireRoutine} from './fire';
-import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubResult} from './github/api';
+import {failureOf, GithubApi, type GithubClient, type GithubIssue, type GithubPullRequest, GithubPulls, type GithubResult, type PullsClient} from './github/api';
 import {branchIssue, classesOf, type LabeledIssue, type LabeledPullRequest, type MergedChild, parseIssueComment, parseLabeled, parseMergedChild, parsePullRequestLabeled, parsePullRequestState, parseUnlabeled, type PullRequestState, verifySignature} from './github/webhook';
 import {holdOf, type IssueThread, openDependencies, readThread} from './holds';
+import {checksState, MERGE_CANDIDATES, type MergeCandidate, type MergeResult, mergeVerdict, pullVerdict} from './merge';
 import {type FinishReport, type Messages, messages, type RetriedFire, type Subject, WAIT_KINDS} from './messages';
 import {consoleNotifier, type Notifier, type NotifyResult, withNotifyFailure} from './notifier';
 import {sha256Hex, timingSafeEqual} from './signature';
@@ -39,6 +40,8 @@ export interface Deps {
   now: () => Date;
   /** The GitHub client; by default a real one on `fetch`, from `GITHUB_TOKEN`. */
   github?: GithubClient;
+  /** The reads of the merge; by default real ones on `fetch`, from `GITHUB_TOKEN`, built only with `merge` in the configuration. */
+  pulls?: PullsClient;
 }
 
 /** What a request is handled with, and what every hook receives. */
@@ -136,6 +139,19 @@ export interface DispatcherHooks {
    * off the cloud session host is blanked to undefined, and one the run did not send stays absent.
    */
   onFinish?(finish: FinishReport, raw: Record<string, unknown>, ctx: Ctx): Promise<void>;
+  /**
+   * A pull request the rule of the merge accepts, asked before `merge`: a reason leaves it to a
+   * person, unlogged, and the pass reads it again on the next tick; null lets it go. Asked only with
+   * `merge` in the configuration.
+   */
+  mergeVeto?(candidate: MergeCandidate, ctx: Ctx): Promise<string | null>;
+  /**
+   * The merge of a pull request the core picked, with the consumer's own token and call, pinned to
+   * `candidate.pull.headSha`: the core holds no call that merges. Required with `merge` in the
+   * configuration, never asked without it. One attempt per head: what it answers, or throws, is
+   * logged and alerted, and that head is not tried again.
+   */
+  merge?(candidate: MergeCandidate, ctx: Ctx): Promise<MergeResult>;
 }
 
 /** A pass of a cron tick. One that throws is logged, and the next runs. */
@@ -165,6 +181,12 @@ export const OUTCOME_NO_TARGET = 'no target';
 
 /** The outcome of a merged pull request whose declared issues the core closed. */
 export const OUTCOME_MERGED = 'merged';
+
+/** The outcome of a pull request `hooks.merge` merged. */
+export const OUTCOME_AUTO_MERGED = 'auto-merged';
+
+/** The outcome of a pull request `hooks.merge` did not merge. */
+export const OUTCOME_MERGE_FAILED = 'merge failed';
 
 /** The outcome of a held issue whose run label the core put back, or whose unblocking it alerted. */
 export const OUTCOME_UNBLOCKED = 'unblocked';
@@ -216,6 +238,7 @@ interface Dispatch {
  */
 export function createDispatcher(config: DispatcherConfig, options: {hooks?: DispatcherHooks; notifier?: Notifier;} = {}): Dispatcher {
   const hooks = options.hooks ?? {};
+  if(config.merge && !hooks.merge) throw new Error('config.merge needs hooks.merge, which makes the merge: the core holds no call that merges');
   const notifier = options.notifier ?? consoleNotifier;
   const catalogue = messages(config);
   const routes: Readonly<Record<string, (request: Request, ctx: Ctx) => Promise<Response>>> = {
@@ -224,7 +247,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     '/runs/waiting': (request, ctx) => handleWaiting(request, ctx)
   };
   const contextOf = (env: DispatcherEnv, deps: Deps): Ctx => {
-    const token = typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN !== '' ? env.GITHUB_TOKEN : null;
+    const token = tokenOf(env);
     const github = deps.github ?? (token === null ? null : new GithubApi(token, deps.fetch, {repository: config.repository, userAgent: USER_AGENT}));
     return {config, env, deps, github, notifier, messages: catalogue};
   };
@@ -234,6 +257,7 @@ export function createDispatcher(config: DispatcherConfig, options: {hooks?: Dis
     {name: 'retryRejected', run: (ctx, now) => retryRejected(ctx, now, hooks)},
     {name: 'retryDeclaredCloses', run: retryDeclaredCloses},
     {name: 'labelUnblocked', run: labelUnblocked},
+    ...config.merge ? [{name: 'mergeReady', run: (ctx: Ctx, now: Date) => mergeReady(ctx, now, hooks)}] : [],
     ...hooks.passes ?? []
   ];
   return {
@@ -973,6 +997,118 @@ async function labelUnblocked(ctx: Ctx, now: Date): Promise<void> {
     if(alert.ok) await record(deliveryId, {kind: 'skip', issue, outcome: OUTCOME_UNBLOCKED, detail: reason}, ctx);
     else await failed(`alert failed: ${alert.error ?? 'unknown'}`);
   });
+}
+
+/**
+ * The merge of a ready pull request: the open pull requests into `merge.base`, oldest first, that
+ * `pullVerdict` accepts, a head already attempted passed over before any read; for each of at most
+ * `MERGE_CANDIDATES`, the check runs of its head, then, when they are green, the thread of its
+ * issue. The first that `mergeVerdict` accepts and `hooks.mergeVeto` lets go is claimed under its
+ * head and handed to `hooks.merge`, and the pass ends: a merge puts every other candidate behind
+ * its base. A read GitHub refused for the token ends the pass with the alert of the token.
+ * @param ctx - The context
+ * @param now - The tick's moment
+ * @param hooks - The hooks, `merge` among them
+ */
+async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<void> {
+  const {config, deps, github} = ctx;
+  const {merge} = config;
+  if(!merge || !hooks.merge) return;
+  const pulls = deps.pulls ?? pullsOf(ctx);
+  if(!pulls || !github) {
+    console.error('mergeReady: no github token: nothing merges');
+    return;
+  }
+  const refused = async (failed: GithubResult<unknown>, what: string): Promise<boolean> => {
+    if(failed.invalidCredential) {
+      await invalidToken(ctx, now);
+      return true;
+    }
+    console.error(`mergeReady: ${what} failed: ${failureOf(failed)}`);
+    return false;
+  };
+  const listed = await pulls.openPullRequests(merge.base);
+  if(!listed.ok) {
+    await refused(listed, 'listing the pull requests');
+    return;
+  }
+  let read = 0;
+  for(const pull of listed.data ?? []) {
+    if(read >= MERGE_CANDIDATES) return;
+    const listedVerdict = pullVerdict(pull, config);
+    const deliveryId = `${MERGE_DELIVERY_PREFIX}${pull.number}:${pull.headSha}`;
+    if(!listedVerdict.eligible || await deps.store.outcomeOf(deliveryId) !== undefined) continue;
+    read++;
+    const runs = await pulls.checkRuns(pull.headSha);
+    if(!runs.ok) {
+      if(await refused(runs, `reading the checks of pr #${pull.number}`)) return;
+      continue;
+    }
+    const checks = checksState(runs.data ?? {total: 0, runs: []}, merge.checks);
+    if(checks !== 'success') continue;
+    const thread = await readThread(github, listedVerdict.issue);
+    if(!thread.ok) {
+      if(thread.invalidCredential) return invalidToken(ctx, now);
+      console.error(`mergeReady: reading #${listedVerdict.issue} of pr #${pull.number} failed: ${thread.reason}`);
+      continue;
+    }
+    const candidate: MergeCandidate = {pull, thread: thread.thread, checks};
+    if(!mergeVerdict(candidate, config).eligible) continue;
+    if((await hooks.mergeVeto?.(candidate, ctx) ?? null) !== null || !await deps.store.claim(deliveryId)) continue;
+    await attemptMerge(candidate, listedVerdict.issue, deliveryId, ctx, hooks.merge);
+    return;
+  }
+}
+
+/**
+ * Hands a claimed pull request to `hooks.merge`, then alerts and logs what it answered: one row per
+ * head, which no pass lists again.
+ * @param candidate - The pull request, its thread and its checks
+ * @param issue - The issue its branch delivers
+ * @param deliveryId - The claim of its head
+ * @param ctx - The context
+ * @param merge - The hook that merges
+ */
+async function attemptMerge(candidate: MergeCandidate, issue: number, deliveryId: string, ctx: Ctx, merge: NonNullable<DispatcherHooks['merge']>): Promise<void> {
+  const {pull} = candidate;
+  let result: MergeResult;
+  try {
+    result = await merge(candidate, ctx);
+  } catch(err) {
+    result = {ok: false, reason: String(err)};
+  }
+  const alert = await notify(ctx, result.ok ? ctx.messages.autoMerged(pull.number, issue, pull.title) : ctx.messages.mergeFailed(pull.number, issue, pull.title, result.reason));
+  const detail = result.ok ? `#${issue}` : `#${issue}: ${result.reason}`;
+  // No `issue` on the row: a row of an issue ends its wait for a dependency, and a merge is no decision on it.
+  await record(deliveryId, {kind: 'skip', ref: pullRef(pull), outcome: result.ok ? OUTCOME_AUTO_MERGED : OUTCOME_MERGE_FAILED, detail: withNotifyFailure(detail, alert)}, ctx);
+}
+
+/**
+ * The reads of the merge on the Worker's token, or null without one.
+ * @param ctx - The context
+ * @returns The reads
+ */
+function pullsOf(ctx: Ctx): PullsClient | null {
+  const token = tokenOf(ctx.env);
+  return token === null ? null : new GithubPulls(token, ctx.deps.fetch, {repository: ctx.config.repository, userAgent: USER_AGENT});
+}
+
+/**
+ * The ref of a pull request's row.
+ * @param pull - The pull request
+ * @returns `pr#<n>`
+ */
+function pullRef(pull: GithubPullRequest): string {
+  return `${PULL_REF_PREFIX}${pull.number}`;
+}
+
+/**
+ * The Worker's GitHub token, or null when it has none.
+ * @param env - The bindings and secrets
+ * @returns The token
+ */
+function tokenOf(env: DispatcherEnv): string | null {
+  return typeof env.GITHUB_TOKEN === 'string' && env.GITHUB_TOKEN !== '' ? env.GITHUB_TOKEN : null;
 }
 
 /**

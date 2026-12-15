@@ -42,6 +42,9 @@ export const PULL_REF_PREFIX = 'pr#';
  */
 export const HOOK_DELIVERY_PREFIX = 'hook:';
 
+/** The prefix of the claim of a merge, `merge:<pull>:<head sha>`: one attempt per head. */
+export const MERGE_DELIVERY_PREFIX = 'merge:';
+
 /** The delivery of a run label put back once a dependency closed. */
 export const UNBLOCK_DELIVERY_PREFIX = 'unblock:';
 

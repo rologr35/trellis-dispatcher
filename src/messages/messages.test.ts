@@ -302,3 +302,27 @@ describe('withdrawn', () => {
     expect(en.withdrawn).toBe('mandate withdrawn: the run stops at its next check; if it still opens a pull request, it is closed without merging');
   });
 });
+
+describe('autoMerged', () => {
+  const PULL_20 = 'https://github.com/owner/repo/pull/20';
+
+  it('es', () => {
+    expect(es.autoMerged(20, 7, 'feat: x')).toBe(`PR #20 mezclada por el dispatcher: feat: x\nEntrega #7\n${PULL_20}`);
+  });
+
+  it('en', () => {
+    expect(en.autoMerged(20, 7, 'feat: x')).toBe(`PR #20 merged by the dispatcher: feat: x\nDelivers #7\n${PULL_20}`);
+  });
+});
+
+describe('mergeFailed', () => {
+  const PULL_20 = 'https://github.com/owner/repo/pull/20';
+
+  it('es', () => {
+    expect(es.mergeFailed(20, 7, 'feat: x', '405 not mergeable')).toBe(`PR #20 sin mezclar (405 not mergeable): feat: x\nEntrega #7\nLa mezcla una persona, o un push la intenta de nuevo\n${PULL_20}`);
+  });
+
+  it('en', () => {
+    expect(en.mergeFailed(20, 7, 'feat: x', '405 not mergeable')).toBe(`PR #20 not merged (405 not mergeable): feat: x\nDelivers #7\nA person merges it, or a push tries again\n${PULL_20}`);
+  });
+});

@@ -1,8 +1,9 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig, TRELLIS_STOP_MARK} from './config';
-import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
+import {createDispatcher, type Ctx, type Deps, type DispatcherHooks, type GithubDelivery, OUTCOME_AUTO_MERGED, OUTCOME_MERGE_FAILED, OUTCOME_UNBLOCK_FAILED, OUTCOME_UNBLOCKED, OUTCOME_WAIT_ENDED, OUTCOME_WAIT_WITHDRAWN, OUTCOME_WITHDRAWN} from './dispatcher';
 import {CLOSE_DELIVERY_PREFIX, HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING, HOOK_DELIVERY_PREFIX, INVALID_TOKEN_DELIVERY_PREFIX, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {OUTCOME_UNTRUSTED} from './holds';
+import {MERGE_CANDIDATES, type MergeCandidate} from './merge';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
 import {MINUTE_MS} from './time';
@@ -70,7 +71,7 @@ function harness(options: {config?: Partial<DispatcherConfigInput>; github?: Fak
   const fetch = recordingFetch(options.fires ?? fireFixtures());
   const notifier = recordingNotifier();
   const config = configOf(options.config);
-  const deps: Deps = {store, fetch, now: () => clock.at, ...options.noGithub ? {} : {github}};
+  const deps: Deps = {store, fetch, now: () => clock.at, ...options.noGithub ? {} : {github, pulls: github}};
   const dispatcher = createDispatcher(config, {hooks: options.hooks, notifier});
   const env = options.env ?? ENV;
   return {
@@ -1783,5 +1784,163 @@ describe('issueEvent', () => {
       expect((await h.send('issue_comment', comment('a thought'))).status).toBe(204);
       expect((await h.send('issue_comment', comment(TRELLIS_STOP_MARK))).status).toBe(204);
     }
+  });
+});
+
+describe('scheduled: mergeReady', () => {
+  const MERGE: NonNullable<DispatcherConfigInput['merge']> = {base: 'main', classes: {S: true, M: /^Verdict: satisfied$/m}, checks: ['test']};
+  const GREEN = {total: 1, runs: [{name: 'test', status: 'completed', conclusion: 'success'}]};
+  const READY = {number: 20, title: 'feat: x', branch: '7-thing', headSha: 'abc', base: 'main', sameRepository: true};
+  const ISSUE_S = {body: PLAN, authorAssociation: 'OWNER', labels: ['S']};
+
+  /** A harness that merges, with the data and hooks given over a ready S. */
+  function merging(options: {github?: FakeGithubData; hooks?: DispatcherHooks; merge?: DispatcherHooks['merge'];} = {}): Harness & {merge: ReturnType<typeof vi.fn>;} {
+    const merge = vi.fn(options.merge ?? (async () => ({ok: true as const})));
+    const h = harness({
+      config: {merge: MERGE},
+      github: {issues: {7: ISSUE_S}, pullRequests: [READY], checkRuns: {abc: GREEN}, ...options.github},
+      hooks: {merge, ...options.hooks}
+    });
+    return Object.assign(h, {merge});
+  }
+
+  const mergeRows = (h: Harness) => h.store.rows.filter(row => row.delivery_id?.startsWith('merge:'));
+
+  it('reads no pull request and writes no row without merge in the configuration', async () => {
+    const merge = vi.fn();
+    const h = harness({github: {pullRequests: [READY], checkRuns: {abc: GREEN}}, hooks: {merge}});
+    await h.tick();
+    expect(h.github.calls.map(each => each.method)).not.toContain('openPullRequests');
+    expect(merge).not.toHaveBeenCalled();
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('refuses a merge in the configuration without the hook that makes it', () => {
+    expect(() => createDispatcher(configOf({merge: MERGE}))).toThrow('merge');
+  });
+
+  it('merges a ready pull request through the hook, at its head, logs it under its head and alerts once', async () => {
+    const h = merging();
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+    const [candidate] = h.merge.mock.calls[0] as [MergeCandidate, Ctx];
+    expect(candidate.pull).toMatchObject({number: 20, headSha: 'abc'});
+    expect(candidate.thread.issue.number).toBe(7);
+    expect(candidate.checks).toBe('success');
+    expect(mergeRows(h)).toEqual([expect.objectContaining({delivery_id: 'merge:20:abc', kind: 'skip', issue: null, ref: 'pr#20', outcome: OUTCOME_AUTO_MERGED, detail: '#7'})]);
+    expect(h.notifier.sent).toEqual([messages(h.config).autoMerged(20, 7, 'feat: x')]);
+    const reads = h.github.calls.length;
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+    expect(h.github.calls.slice(reads).map(each => each.method)).toEqual(['openPullRequests']);
+    expect(h.notifier.sent).toHaveLength(1);
+  });
+
+  it('logs a merge the hook could not make, and alerts it once', async () => {
+    const h = merging({merge: async () => ({ok: false, reason: '405 not mergeable'})});
+    await h.tick();
+    await h.tick();
+    expect(mergeRows(h)).toEqual([expect.objectContaining({ref: 'pr#20', outcome: OUTCOME_MERGE_FAILED, detail: '#7: 405 not mergeable'})]);
+    expect(h.notifier.sent).toEqual([messages(h.config).mergeFailed(20, 7, 'feat: x', '405 not mergeable')]);
+  });
+
+  it('logs a hook that throws as a merge that failed', async () => {
+    const h = merging({merge: async () => {
+      throw new Error('boom');
+    }});
+    await h.tick();
+    expect(mergeRows(h)).toEqual([expect.objectContaining({outcome: OUTCOME_MERGE_FAILED, detail: '#7: Error: boom'})]);
+    expect(h.notifier.sent).toHaveLength(1);
+  });
+
+  it('keeps the alert\'s failure on the row', async () => {
+    const h = merging();
+    h.notifier.result = {ok: false, error: 'chat down'};
+    await h.tick();
+    expect(mergeRows(h)[0]?.detail).toBe('#7 | alert failed: chat down');
+  });
+
+  it('leaves a pull request a veto stops to a person, with no row', async () => {
+    const mergeVeto = vi.fn(async () => 'touches money');
+    const h = merging({hooks: {mergeVeto}});
+    await h.tick();
+    expect(mergeVeto).toHaveBeenCalledTimes(1);
+    expect(h.merge).not.toHaveBeenCalled();
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it.each<[string, FakeGithubData]>([
+    ['a draft', {pullRequests: [{...READY, draft: true}]}],
+    ['a branch of a fork', {pullRequests: [{...READY, sameRepository: false}]}],
+    ['another base', {pullRequests: [{...READY, base: 'develop'}]}],
+    ['red checks', {checkRuns: {abc: {total: 1, runs: [{name: 'test', status: 'completed', conclusion: 'failure'}]}}}],
+    ['pending checks', {checkRuns: {abc: {total: 1, runs: [{name: 'test', status: 'in_progress', conclusion: ''}]}}}],
+    ['no checks', {checkRuns: {}}],
+    ['an M without its mark', {issues: {7: {...ISSUE_S, labels: ['M']}}}],
+    ['a gate an amendment adds', {comments: {7: [{body: '## Amendment (2026-12-01)\n\nGates: deploy', author: 'alice', authorAssociation: 'MEMBER', createdAt: ''}]}}],
+    ['an issue closed', {issues: {7: {...ISSUE_S, open: false}}}],
+    ['an L', {issues: {7: {...ISSUE_S, labels: ['L']}}}]
+  ])('merges nothing for %s', async (_name, github) => {
+    const h = merging({github});
+    await h.tick();
+    expect(h.merge).not.toHaveBeenCalled();
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('merges an M whose body carries its mark', async () => {
+    const h = merging({github: {issues: {7: {...ISSUE_S, labels: ['M']}}, pullRequests: [{...READY, body: 'Review\nVerdict: satisfied'}]}});
+    await h.tick();
+    expect(h.merge).toHaveBeenCalledTimes(1);
+  });
+
+  it('merges one pull request per tick, the oldest first', async () => {
+    const h = merging({github: {
+      issues: {7: ISSUE_S, 8: ISSUE_S},
+      pullRequests: [READY, {...READY, number: 21, branch: '8-other', headSha: 'def'}],
+      checkRuns: {abc: GREEN, def: GREEN}
+    }});
+    await h.tick();
+    expect(h.merge.mock.calls.map(([candidate]) => (candidate as MergeCandidate).pull.number)).toEqual([20]);
+    await h.tick();
+    expect(h.merge.mock.calls.map(([candidate]) => (candidate as MergeCandidate).pull.number)).toEqual([20, 21]);
+  });
+
+  it('reads at most MERGE_CANDIDATES pull requests a tick', async () => {
+    const pullRequests = Array.from({length: MERGE_CANDIDATES + 2}, (_, at) => ({...READY, number: 30 + at, branch: `${40 + at}-x`, headSha: `s${at}`}));
+    const h = merging({github: {pullRequests, checkRuns: {}}});
+    await h.tick();
+    expect(h.github.calls.filter(each => each.method === 'checkRuns')).toHaveLength(MERGE_CANDIDATES);
+  });
+
+  it('alerts a refused token once a day, and merges nothing', async () => {
+    const h = merging({github: {failing: {checkRuns: 403}}});
+    await h.tick();
+    await h.tick();
+    expect(h.merge).not.toHaveBeenCalled();
+    expect(h.notifier.sent).toEqual([messages(h.config).invalidToken()]);
+  });
+
+  it('does nothing with no token, and says why', async () => {
+    const merge = vi.fn();
+    const h = harness({config: {merge: MERGE}, hooks: {merge}, noGithub: true, env: {GITHUB_WEBHOOK_SECRET: SECRET}});
+    await h.tick();
+    expect(merge).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('mergeReady: no github token'));
+  });
+
+  it('through the real clients, requests no merge and no GraphQL: the hook merges', async () => {
+    const issue = {number: 7, title: 't', body: PLAN, state: 'open', labels: [{name: 'S'}], assignees: [], user: {login: 'alice'}, author_association: 'OWNER'};
+    const fetch = recordingFetch([
+      {method: 'GET', path: '/repos/owner/repo/pulls', body: [{number: 20, title: 'feat: x', body: '', draft: false, labels: [], head: {ref: '7-thing', sha: 'abc', repo: {full_name: 'owner/repo'}}, base: {ref: 'main'}}]},
+      {method: 'GET', path: '/repos/owner/repo/commits/abc/check-runs', body: {total_count: 1, check_runs: [{name: 'test', status: 'completed', conclusion: 'success'}]}},
+      {method: 'GET', path: '/repos/owner/repo/issues/7', body: issue},
+      {method: 'GET', path: '/repos/owner/repo/issues/7/comments', body: []}
+    ]);
+    const merge = vi.fn(async () => ({ok: true as const}));
+    const dispatcher = createDispatcher(configOf({merge: MERGE}), {hooks: {merge}, notifier: recordingNotifier()});
+    await dispatcher.scheduled(ENV, {store: new MemoryEventStore(), fetch, now: () => new Date()}, new Date());
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(fetch.requests.some(each => new URL(each.url).pathname === '/repos/owner/repo/pulls')).toBe(true);
+    expect(fetch.requests.filter(each => /\/merge|\/graphql|update-branch/.test(new URL(each.url).pathname))).toEqual([]);
   });
 });

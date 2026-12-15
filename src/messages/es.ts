@@ -42,5 +42,9 @@ export const es: Words = {
   waitWithdrawn: 'se retiró su espera de una dependencia; el dispatcher ya no lo retoma',
   waitNotWithdrawn: 'no se pudo registrar el retiro; su espera de una dependencia sigue en pie. Escribe de nuevo la marca de parada',
   withdrawn: 'mandato retirado: la corrida se detendrá en su siguiente comprobación; si aun así abre una PR, se cierra sin mezclar',
-  personStarts: 'una persona arranca cada corrida'
+  personStarts: 'una persona arranca cada corrida',
+  autoMerged: (pull, title) => `PR #${pull} mezclada por el dispatcher: ${title}`,
+  mergeFailed: (pull, reason, title) => `PR #${pull} sin mezclar (${reason}): ${title}`,
+  delivers: issue => `Entrega #${issue}`,
+  mergeByHand: 'La mezcla una persona, o un push la intenta de nuevo'
 };

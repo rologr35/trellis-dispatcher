@@ -39,5 +39,9 @@ export const en: Words = {
   waitWithdrawn: 'its wait for a dependency is withdrawn; the dispatcher will not resume it',
   waitNotWithdrawn: 'the withdrawal could not be recorded; its wait for a dependency still stands. Write the stop mark again',
   withdrawn: 'mandate withdrawn: the run stops at its next check; if it still opens a pull request, it is closed without merging',
-  personStarts: 'a person starts every run'
+  personStarts: 'a person starts every run',
+  autoMerged: (pull, title) => `PR #${pull} merged by the dispatcher: ${title}`,
+  mergeFailed: (pull, reason, title) => `PR #${pull} not merged (${reason}): ${title}`,
+  delivers: issue => `Delivers #${issue}`,
+  mergeByHand: 'A person merges it, or a push tries again'
 };

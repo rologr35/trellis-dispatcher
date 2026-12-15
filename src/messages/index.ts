@@ -81,6 +81,10 @@ export interface Words {
   waitNotWithdrawn: string;
   withdrawn: string;
   personStarts: string;
+  autoMerged(pull: number, title: string): string;
+  mergeFailed(pull: number, reason: string, title: string): string;
+  delivers(issue: number): string;
+  mergeByHand: string;
 }
 
 /** What a catalogue reads of the configuration. */
@@ -132,6 +136,10 @@ export interface Messages {
   withdrawn: string;
   /** Why `unblocked` puts no label at `start = person`. */
   personStarts: string;
+  /** A pull request `hooks.merge` merged, with the issue it delivers. */
+  autoMerged(pull: number, issue: number, title: string): string;
+  /** A pull request `hooks.merge` did not merge, with why. */
+  mergeFailed(pull: number, issue: number, title: string, reason: string): string;
 }
 
 /**
@@ -161,6 +169,7 @@ export function messages(config: MessageConfig): Messages {
   const words = WORDS[config.locale];
   const {run, notReady} = config.labels;
   const name = (subject: Subject) => (subject.issue === undefined ? subject.ref ?? words.noReference : `#${subject.issue}`);
+  const pullLink = (pull: number) => `https://github.com/${config.repository.owner}/${config.repository.name}/pull/${pull}`;
   const link = (issue: number | undefined) => (issue === undefined ? undefined : `https://github.com/${config.repository.owner}/${config.repository.name}/issues/${issue}`);
   return {
     finish: (report, extra) => lines(`${name(report)} ${report.routine}: ${words.outcomes[report.outcome] ?? report.outcome}`, report.detail, link(report.issue), report.sessionUrl, extra),
@@ -203,7 +212,9 @@ export function messages(config: MessageConfig): Messages {
     waitWithdrawn: subject => lines(`${name(subject)}: ${words.waitWithdrawn}`, link(subject.issue)),
     waitNotWithdrawn: subject => lines(`${name(subject)}: ${words.waitNotWithdrawn}`, link(subject.issue)),
     withdrawn: words.withdrawn,
-    personStarts: words.personStarts
+    personStarts: words.personStarts,
+    autoMerged: (pull, issue, title) => lines(words.autoMerged(pull, title), words.delivers(issue), pullLink(pull)),
+    mergeFailed: (pull, issue, title, reason) => lines(words.mergeFailed(pull, reason, title), words.delivers(issue), words.mergeByHand, pullLink(pull))
   };
 }
 
