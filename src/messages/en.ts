@@ -42,7 +42,7 @@ export const en: Words = {
   personStarts: 'a person starts every run',
   autoMerged: (pull, title) => `PR #${pull} merged by the dispatcher: ${title}`,
   mergeFailed: (pull, reason, title) => `PR #${pull} not merged (${reason}): ${title}`,
-  mergeLookupsFull: tried => `${tried} pull requests the dispatcher already tried fill every tick: newer ones are not merged. Close them or push to them`,
+  mergeLookupsFull: tried => `${tried} pull requests the dispatcher already tried fill every tick: the ones after them are not read. Close them or push to them`,
   delivers: issue => `Delivers #${issue}`,
   mergeByHand: 'A person merges it, or a push tries again'
 };

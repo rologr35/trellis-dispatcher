@@ -317,11 +317,11 @@ describe('autoMerged', () => {
 
 describe('mergeLookupsFull', () => {
   it('es', () => {
-    expect(es.mergeLookupsFull(20)).toBe('20 PRs ya intentadas por el dispatcher ocupan cada tick: las más nuevas no se mezclan. Ciérralas o haz push a ellas');
+    expect(es.mergeLookupsFull(20)).toBe('20 PRs ya intentadas por el dispatcher ocupan cada tick: las que siguen no se leen. Ciérralas o haz push a ellas');
   });
 
   it('en', () => {
-    expect(en.mergeLookupsFull(20)).toBe('20 pull requests the dispatcher already tried fill every tick: newer ones are not merged. Close them or push to them');
+    expect(en.mergeLookupsFull(20)).toBe('20 pull requests the dispatcher already tried fill every tick: the ones after them are not read. Close them or push to them');
   });
 });
 

@@ -45,7 +45,7 @@ export const es: Words = {
   personStarts: 'una persona arranca cada corrida',
   autoMerged: (pull, title) => `PR #${pull} mezclada por el dispatcher: ${title}`,
   mergeFailed: (pull, reason, title) => `PR #${pull} sin mezclar (${reason}): ${title}`,
-  mergeLookupsFull: tried => `${tried} PRs ya intentadas por el dispatcher ocupan cada tick: las más nuevas no se mezclan. Ciérralas o haz push a ellas`,
+  mergeLookupsFull: tried => `${tried} PRs ya intentadas por el dispatcher ocupan cada tick: las que siguen no se leen. Ciérralas o haz push a ellas`,
   delivers: issue => `Entrega #${issue}`,
   mergeByHand: 'La mezcla una persona, o un push la intenta de nuevo'
 };

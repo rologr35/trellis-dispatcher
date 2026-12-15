@@ -1040,7 +1040,7 @@ async function mergeReady(ctx: Ctx, now: Date, hooks: DispatcherHooks): Promise<
     const listedVerdict = pullVerdict(pull, config);
     if(!listedVerdict.eligible) continue;
     if(lookups >= MERGE_LOOKUPS) {
-      // Heads already tried, oldest first, would keep this one unread on every tick: a person is told.
+      // Heads already tried, oldest first, keep this one and those after it unread on every tick: a person is told.
       await alertOnce(ctx, `${MERGE_FULL_DELIVERY_PREFIX}${now.toISOString().slice(0, 10)}`, ctx.messages.mergeLookupsFull(lookups - read));
       return;
     }
