@@ -1,5 +1,5 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
-import {GithubApi, refusesToken} from './api';
+import {GithubApi, GithubPulls, refusesToken} from './api';
 
 const TOKEN = 'github-token';
 const OPTIONS = {repository: {owner: 'owner', name: 'repo'}, userAgent: 'trellis-dispatcher-test'};
@@ -275,5 +275,66 @@ describe('refusesToken', () => {
     ['a 500', 500, '', {}, false]
   ])('reads %s', (_name, status, text, headers, refused) => {
     expect(refusesToken(new Response(text, {status, headers}), text)).toBe(refused);
+  });
+});
+
+describe('the pull request reads of the merge', () => {
+  let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+  let pulls: GithubPulls;
+
+  beforeEach(() => {
+    fetchMock = vi.fn<typeof fetch>(async () => Response.json([]));
+    pulls = new GithubPulls(TOKEN, fetchMock, OPTIONS);
+  });
+
+  it('lists the open pull requests of a base, oldest first, and reads each one', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json([
+      {number: 20, title: 't', body: 'Closes #7', draft: false, labels: [{name: 'agent'}], head: {ref: '7-thing', sha: 'abc', repo: {full_name: 'Owner/Repo'}}, base: {ref: 'main', repo: {full_name: 'owner/repo'}}},
+      {number: 21, title: 'u', body: null, draft: true, labels: [], head: {ref: '8-x', sha: 'def', repo: {full_name: 'someone/repo'}}, base: {ref: 'main'}},
+      {number: 22, head: {ref: '9-y', sha: 'f00', repo: null}, base: {ref: 'main'}}
+    ]));
+    const result = await pulls.openPullRequests('main');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(urlOf(url)).toBe('https://api.github.com/repos/owner/repo/pulls?state=open&base=main&sort=created&direction=asc&per_page=100');
+    expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${TOKEN}`);
+    expect(result).toEqual({ok: true, status: 200, data: [
+      {number: 20, title: 't', body: 'Closes #7', draft: false, labels: ['agent'], branch: '7-thing', headSha: 'abc', base: 'main', sameRepository: true},
+      {number: 21, title: 'u', body: '', draft: true, labels: [], branch: '8-x', headSha: 'def', base: 'main', sameRepository: false},
+      {number: 22, title: '', body: '', draft: false, labels: [], branch: '9-y', headSha: 'f00', base: 'main', sameRepository: false}
+    ]});
+  });
+
+  it('encodes the base', async () => {
+    await pulls.openPullRequests('release/1 x');
+    expect(urlOf(fetchMock.mock.calls[0][0])).toContain('base=release%2F1%20x&');
+  });
+
+  it('reads the check runs of a commit and their total', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({total_count: 3, check_runs: [
+      {name: 'test', status: 'completed', conclusion: 'success'},
+      {name: 'lint', status: 'in_progress', conclusion: null}
+    ]}));
+    const result = await pulls.checkRuns('abc');
+    expect(urlOf(fetchMock.mock.calls[0][0])).toBe('https://api.github.com/repos/owner/repo/commits/abc/check-runs?per_page=100');
+    expect(result).toEqual({ok: true, status: 200, data: {total: 3, runs: [
+      {name: 'test', status: 'completed', conclusion: 'success'},
+      {name: 'lint', status: 'in_progress', conclusion: ''}
+    ]}});
+  });
+
+  it('answers a refused token as the issue client does', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('Resource not accessible by personal access token', {status: 403}));
+    expect(await pulls.checkRuns('abc')).toMatchObject({ok: false, status: 403, invalidCredential: true});
+  });
+
+  it('only reads: no merge, no branch update, no variable, no GraphQL', async () => {
+    await pulls.openPullRequests('main');
+    await pulls.checkRuns('abc');
+    const methods = Object.getOwnPropertyNames(GithubPulls.prototype).filter(name => name !== 'constructor');
+    expect(methods.sort()).toEqual(['checkRuns', 'openPullRequests']);
+    for(const [input, init] of fetchMock.mock.calls) {
+      expect(init?.method).toBe('GET');
+      expect(urlOf(input)).not.toMatch(/\/merge|\/graphql|update-branch|\/variables/);
+    }
   });
 });
