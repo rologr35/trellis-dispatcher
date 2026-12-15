@@ -1,5 +1,5 @@
 import {byEventOrder, CLOSE_DELIVERY_PREFIX, columnsOf, type DeliveryOutcome, type DispatchEvent, type EventRow, type EventStore, eventOrderOf, type FailedClose, failedCloseOf, type FireQuery, type FireStatus, HOLD_WAITING, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, recordsKeptLabel, rejectedOf, releaseRef, RETRY_DELIVERY_PREFIX, type RejectedFire, type UnclosedFire, unclosedOf} from '../events';
-import type {GithubClient, GithubComment, GithubIssue, GithubResult} from '../github/api';
+import type {CheckRuns, GithubClient, GithubComment, GithubIssue, GithubPullRequest, GithubResult, PullsClient} from '../github/api';
 import {hmacHex} from '../signature';
 import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from '../time';
 
@@ -227,7 +227,7 @@ export class MemoryEventStore implements EventStore {
 
 /** A call the fake GitHub client received. */
 export interface GithubCall {
-  method: keyof GithubClient;
+  method: FakeMethod;
   args: unknown[];
 }
 
@@ -236,6 +236,9 @@ export interface GithubCall {
  * 403 as the real client does for a token refused, or the status with the flag given otherwise.
  */
 export type FakeFailure = number | {status: number; invalidCredential?: boolean;};
+
+/** A method of the fake: of the issue client, or of the merge's reads. */
+export type FakeMethod = keyof GithubClient | keyof PullsClient;
 
 /**
  * What the fake GitHub client answers, read at each call, so a suite may change it after building
@@ -250,8 +253,12 @@ export interface FakeGithubData {
   comments?: Record<number, GithubComment[]>;
   /** What every search answers. */
   search?: Partial<GithubIssue>[];
+  /** The open pull requests, oldest first; `openPullRequests` answers those of its base. */
+  pullRequests?: Partial<GithubPullRequest>[];
+  /** The check runs of each head, by its sha; a head it does not hold has none. */
+  checkRuns?: Record<string, CheckRuns>;
   /** Methods that fail, with the status they fail with. */
-  failing?: Partial<Record<keyof GithubClient, FakeFailure>>;
+  failing?: Partial<Record<FakeMethod, FakeFailure>>;
 }
 
 /**
@@ -277,8 +284,28 @@ export function githubIssue(fields: Partial<GithubIssue> = {}): GithubIssue {
   };
 }
 
-/** A GitHub client that answers from data and records every call, in order. */
-export class FakeGithub implements GithubClient {
+/**
+ * An open pull request with every field, the given ones over a ready one of `owner/repo` into `main`.
+ * @param fields - What differs
+ * @returns The pull request
+ */
+export function githubPullRequest(fields: Partial<GithubPullRequest> = {}): GithubPullRequest {
+  return {
+    number: 1,
+    title: '',
+    body: '',
+    draft: false,
+    labels: [],
+    branch: '',
+    headSha: '',
+    base: 'main',
+    sameRepository: true,
+    ...fields
+  };
+}
+
+/** A GitHub client, and the merge's reads, that answer from data and record every call, in order. */
+export class FakeGithub implements GithubClient, PullsClient {
 
   /** The calls, in the order they came. */
   readonly calls: GithubCall[] = [];
@@ -344,6 +371,14 @@ export class FakeGithub implements GithubClient {
     return this.#answer('search', [query, pages], () => (this.#data.search ?? []).map(each => githubIssue(each)));
   }
 
+  async openPullRequests(base: string): Promise<GithubResult<GithubPullRequest[]>> {
+    return this.#answer('openPullRequests', [base], () => (this.#data.pullRequests ?? []).map(each => githubPullRequest(each)).filter(each => each.base === base));
+  }
+
+  async checkRuns(sha: string): Promise<GithubResult<CheckRuns>> {
+    return this.#answer('checkRuns', [sha], () => this.#data.checkRuns?.[sha] ?? {total: 0, runs: []});
+  }
+
   /**
    * An issue as it stands now: its data, its labels as the calls left them, closed if `close` closed it.
    * @param issue - The issue number
@@ -376,7 +411,7 @@ export class FakeGithub implements GithubClient {
    * @param read - The data it answers, undefined for a 404
    * @returns The result
    */
-  #answer<T>(method: keyof GithubClient, args: unknown[], read: () => T | undefined): GithubResult<T> {
+  #answer<T>(method: FakeMethod, args: unknown[], read: () => T | undefined): GithubResult<T> {
     this.calls.push({method, args});
     const failing = this.#data.failing?.[method];
     if(failing !== undefined) {

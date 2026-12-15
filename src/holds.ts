@@ -83,6 +83,18 @@ export async function holdOf(thread: IssueThread, ctx: HoldContext): Promise<Hol
 }
 
 /**
+ * The gates a trusted plan names, read as `holdOf` reads them: every `Gates:` line of the body and
+ * of the trusted amendments. The merge asks it again on the thread as it stands when it merges.
+ * @param thread - The issue and its comments
+ * @param config - The locale, the trusted associations, the amendment heading and the none words
+ * @returns The gates, empty when every line says none, or null when nobody trusted wrote the plan or no text has the line
+ */
+export function namedGates(thread: IssueThread, config: DispatcherConfig): string[] | null {
+  const plan = trustedPlan(thread, config);
+  return plan === null ? null : gatesOf(plan, config);
+}
+
+/**
  * The texts a plan is read from: the body when a trusted author wrote it, and every amendment a
  * trusted author wrote, which is how a person makes an outsider's issue a plan.
  * @param thread - The issue and its comments

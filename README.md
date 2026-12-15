@@ -2,14 +2,14 @@
 
 The dispatcher of trellis's Autonomy module, as a core a Cloudflare Worker imports. When a person puts the run label on an issue, it fires the routine of the issue's class, with the text `#<n>`. It logs each fire in a D1 table, and closes it from what GitHub says: a pull request from the issue's branch, a stop mark, or the run label taken off. A cron sweeps the fires that never reported their end, retries the refused ones, and puts the run label back when an issue's dependencies close.
 
-The core never merges. See [What the core never does](#what-the-core-never-does).
+The core never merges by itself. With `merge` in its configuration, it picks a ready pull request by a fixed rule, and the consumer's `hooks.merge` merges it (see [Merging a ready pull request](#merging-a-ready-pull-request) and [What the core never does](#what-the-core-never-does)).
 
 ## Install
 
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.3.0
+npm install github:rologr35/trellis-dispatcher#v0.4.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -66,6 +66,8 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 
 `noGates` says which words of a `Gates:` line name no gate, read as `amendmentHeading` is. Without it, the none words of the locale count (see [Holds](#holds)). A project whose own guard counts only `ninguno` gives `/^ninguno$/i`, so the core never fires a plan that guard holds.
 
+`merge` lets the core pick a ready pull request for `hooks.merge` to merge: `{base, classes, checks}`. Without it, the core reads no pull request and merges nothing. See [Merging a ready pull request](#merging-a-ready-pull-request).
+
 `timings` set the cadence of the scheduled passes:
 
 - `cronMinutes` must match the cron of `wrangler.jsonc`. `readConfig` cannot see the cron, so nothing ties the two.
@@ -90,7 +92,7 @@ Every secret is a Worker secret, set with `npx wrangler secret put <NAME>`. The 
 | Secret | What it is |
 |---|---|
 | `GITHUB_WEBHOOK_SECRET` | The secret of the GitHub webhook; `POST /github` checks its signature. |
-| `GITHUB_TOKEN` | A fine-grained token to the one repository: issues read and write, pull requests read, metadata read. Without it, a run label is logged as `no github token` and nothing fires. |
+| `GITHUB_TOKEN` | A fine-grained token to the one repository: issues read and write, pull requests read, metadata read, and, with `merge`, checks read. Without it, a run label is logged as `no github token` and nothing fires. |
 | `FINISH_SECRET` | The bearer of `POST /runs/finish` and `POST /runs/waiting`. Every routine holds it. |
 | `FIRE_URL_<ROUTINE>__<LOGIN>`, `FIRE_TOKEN_<ROUTINE>__<LOGIN>` | The fire URL and token of one person's routine. |
 | `FIRE_URL_<ROUTINE>`, `FIRE_TOKEN_<ROUTINE>` | The routine's fire URL and token when the person who labelled has none of their own. |
@@ -175,6 +177,7 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
    - A refused retry asks `hooks.onFireRefused` and `hooks.deferRefused`, as a first fire does. A detail of `onFireRefused` logs the retry `retried` and ends it, unalerted. `deferRefused` answering true logs the retry `deferred`, unalerted, and spends no attempt; a first fire it defers stays `rejected`, since that is the outcome the pass lists. A deferred fire is retried on every tick, one row each, and a fire deferred at least once is given up, alerted once, on the last tick of `timings.retryWindowHours` if `maxRetries` has not come first. The store keeps listing such a fire for one more window, so a tick that finds it past its own (the last one was missed) gives it up instead of letting it drop. A fire whose ticks are all missed for that second window too (the cron down for a whole window) leaves the list unalerted.
 4. `retryDeclaredCloses`: closes again each issue that a merged pull request declares and that failed to close.
 5. `labelUnblocked`: unblocks the issues the core held for a dependency, as `start` says, and releases a run label a hold could not take off (see [Holds](#holds)).
+6. `mergeReady`, only with `merge`: hands one ready pull request to `hooks.merge` (see [Merging a ready pull request](#merging-a-ready-pull-request)).
 
 Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
 
@@ -198,6 +201,8 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `onPullRequest` | A pull request delivery `parsePullRequestState` reads, after the core, with its state and the delivery. |
 | `onLabelClose` | A pull request labelled `closeOn.label` that closes a fire, with that fire, before the finish alert: a text ends the alert. |
 | `onFinish` | A routine's report, after the core logged it. |
+| `mergeVeto` | A pull request the rule of the merge accepts, before `merge`: a reason leaves it to a person. |
+| `merge` | The merge of the pull request the core picked, with your own token. Required with `merge` in the configuration. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
 
 The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log. Every alert and comment text is in `src/messages/`, in `en` and `es`.
@@ -244,6 +249,57 @@ Two rules of the core are exported, so your own reads of `events` and your own c
 - The ordering of the log: a row is later than another by `created_at`, then by `id` within the same millisecond. In SQL, `laterThanSql('l', 'r')` is the condition that the row aliased `l` comes after the row aliased `r`. In TypeScript, `byEventOrder(a, b)` compares two `EventOrderKey`s (`{id, createdAt}`), oldest first, and `eventOrderOf(row)` reads a row of `events` as one.
 - The reading of a refused token: `refusesToken(response, text)` is true for a 401, and for a 403 that is not a rate limit, an archived repository or a locked issue. It is what sets `invalidCredential` on the core's own calls.
 
+## Merging a ready pull request
+
+The core can pick a pull request that is ready to merge, by a fixed rule, and hand it to your `hooks.merge`. The core's GitHub clients have no call that merges, so the merge is always your own call, with a token of your own.
+
+```ts
+const result = readConfig({
+  // …
+  merge: {base: 'main', classes: {S: true, M: /^Verdict: satisfied$/m}, checks: ['test']}
+});
+const dispatcher = createDispatcher(result.config, {hooks: {
+  async merge(candidate, ctx) {
+    // Your own call, pinned to the head the core read.
+    const response = await ctx.deps.fetch(`https://api.github.com/repos/owner/repo/pulls/${candidate.pull.number}/merge`, {
+      method: 'PUT',
+      headers: {Authorization: `Bearer ${String(ctx.env.MERGE_TOKEN)}`, Accept: 'application/vnd.github+json', 'User-Agent': 'my-worker'},
+      body: JSON.stringify({sha: candidate.pull.headSha, merge_method: 'squash'})
+    });
+    return response.ok ? {ok: true} : {ok: false, reason: `${response.status} ${(await response.text()).slice(0, 200)}`};
+  }
+}});
+```
+
+The keys of `merge`:
+
+- `base`: the only base branch merged into.
+- `classes`: the classes whose pull requests may be merged. Each maps to `true`, or to a mark the pull request body must match: a RegExp, or its source, read as `amendmentHeading` is. A class of `labels.humanOnlyClasses` is refused.
+- `checks`: the check runs that must be on the head and successful. Never empty, so a check not created yet is never read as green.
+
+`readConfig` refuses a malformed key by its path, and `createDispatcher` throws when `merge` is given without `hooks.merge`.
+
+On each tick, the pass `mergeReady` lists the open pull requests into `base`, oldest first, one page of a hundred. It reads at most `MERGE_CANDIDATES` (5) of them, and passes over a head it already tried before any read. A pull request is merged when, in this order:
+
+1. it is not a draft, carries neither `labels.human` nor a `labels.notReady` label, and its branch is of the repository and names an issue (`pullRequest.issueBranch`); its body declares it closes no other issue;
+2. every check run of its head completed with `success`, `neutral` or `skipped`, and each name of `checks` is among them as `success`;
+3. its issue is an open, unassigned issue with exactly one class, a class of `classes`, neither `labels.human` nor a `labels.notReady` label, no trusted stop mark among its comments, and no wait for a dependency;
+4. the plan has a trusted `Gates:` line, and every such line of the plan and its amendments names no gate, as [Holds](#holds) reads them;
+5. its body matches the mark of its class, if the class has one;
+6. `hooks.mergeVeto`, if given, answers null. A reason leaves it to a person with no row, and the next tick reads it again. A veto that throws is logged and counts as a veto.
+
+The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge` as a `MergeCandidate` (`pull`, `thread`, `checks`, `issueClass`), and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is alerted and logged as a `skip` with ref `pr#<pull>`: `auto-merged`, or `merge failed` with the reason. A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
+
+Each head is tried once. A refusal, a 5xx included, is alerted and not tried again on that head; a push makes a new head. A base that asks for an up-to-date branch fails the merge of a pull request left behind by an earlier one: `hooks.merge` updates the branch itself, or a person does.
+
+Its limits:
+
+- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick: when they fill it and pull requests after them stay unread, tried or not, a person is alerted once a day to close them or push to them.
+- A stop mark leaves the issue's pull requests to a person for good, a later run's included.
+- Only check runs are read. A project whose CI reports only commit statuses merges nothing: its checks read as `missing`. A commit status the base requires is enforced by GitHub's branch protection when `hooks.merge` merges, not by the core.
+- A required check counts by its name, whatever app created it, and the mark of a class is matched against the body the run wrote. A project that wants a check bound to its app, or a mark a person or a reviewer wrote, says so in `hooks.mergeVeto`.
+- A token without checks read is refused, and alerted once a day as any refused token.
+
 ## Dropping your own retry pass
 
 A consumer that kept a retry pass of its own in 0.2.0, or answered `rejectedFires` with an empty list so the core's pass did nothing, moves to the core's pass:
@@ -286,6 +342,8 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_NO_TOKEN` | `no github token` |
 | `OUTCOME_NO_TARGET` | `no target` |
 | `OUTCOME_MERGED` | `merged` |
+| `OUTCOME_AUTO_MERGED` | `auto-merged` |
+| `OUTCOME_MERGE_FAILED` | `merge failed` |
 | `OUTCOME_UNBLOCKED` | `unblocked` |
 | `OUTCOME_UNBLOCK_FAILED` | `unblock failed` |
 | `OUTCOME_WITHDRAWN` | `withdrawn` |
@@ -318,7 +376,7 @@ const response = await dispatcher.fetch(request, {GITHUB_WEBHOOK_SECRET: 'webhoo
 
 ## What the core never does
 
-The core never merges. It holds no merge token. Its GitHub client has no call that merges, updates a branch, writes a variable, or talks GraphQL, so it cannot do any of those by construction. A suite drives every delivery and route through the real client and asserts that no request reached `/merge` or `/graphql`.
+The core never merges by itself. It holds no merge token. Its GitHub clients have no call that merges, updates a branch, writes a variable, or talks GraphQL, so it cannot do any of those by construction. A suite drives every delivery, route and pass through the real clients and asserts that no request reached `/merge` or `/graphql`. With `merge` in the configuration, the core picks a pull request and your `hooks.merge` merges it, with your own token.
 
 It never starts an issue a person did not label. The only label it puts back itself is the run label of an issue it held for a dependency, and only when `start` is `label`.
 
@@ -327,6 +385,20 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.4.0
+
+No new migration.
+
+- `merge` in the configuration, with `hooks.merge` and `hooks.mergeVeto`, lets the core pick a ready pull request and your hook merge it (see [Merging a ready pull request](#merging-a-ready-pull-request)).
+- `GithubPulls` reads the open pull requests of a base and the check runs of a head; `Deps.pulls` replaces it in a suite. `FakeGithub` answers both.
+- `namedGates` answers the gates a trusted plan names, as the holds read them.
+- `OUTCOME_AUTO_MERGED` (`auto-merged`) and `OUTCOME_MERGE_FAILED` (`merge failed`).
+
+What a 0.3.0 consumer changes:
+
+- Nothing, without `merge` in its configuration: no pull request is read and no new row is written.
+- A `Messages` or `Words` object built by hand, rather than by `messages(config)`, adds `autoMerged`, `mergeFailed` and `mergeLookupsFull`, and the words `autoMerged`, `mergeFailed`, `mergeLookupsFull`, `delivers` and `mergeByHand`.
 
 ### 0.3.0
 

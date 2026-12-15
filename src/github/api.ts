@@ -4,10 +4,12 @@ import {labelNames} from './webhook';
 
 /**
  * The few GitHub calls the dispatcher makes, on one repository, behind one fine-grained token
- * (issues read and write, pull requests and metadata read). Every call answers a typed result and
- * never throws, so a GitHub that is down or a token that lost a permission is a logged detail and
- * not a 500 of the Worker. No call merges, updates a branch, writes a variable or talks GraphQL:
- * the core cannot merge, by construction.
+ * (issues read and write, pull requests and metadata read, and checks read for the merge's reads).
+ * Every call answers a typed result and never throws, so a GitHub that is down or a token that lost
+ * a permission is a logged detail and not a 500 of the Worker. `GithubApi` reads and writes issues;
+ * `GithubPulls` only reads pull requests and their check runs, for the merge a consumer's hook makes.
+ * No call merges, updates a branch, writes a variable or talks GraphQL, and the one function that
+ * makes a call stays private to this module: the core cannot merge, by construction.
  */
 
 /** The API this client talks to. */
@@ -112,19 +114,79 @@ interface SearchPayload {
   items?: unknown;
 }
 
+interface PullRequestPayload {
+  number?: unknown;
+  title?: unknown;
+  body?: unknown;
+  draft?: unknown;
+  labels?: unknown;
+  head?: {ref?: unknown; sha?: unknown; repo?: {full_name?: unknown;} | null;};
+  base?: {ref?: unknown;};
+}
+
+interface CheckRunsPayload {
+  total_count?: unknown;
+  check_runs?: unknown;
+}
+
+interface CheckRunPayload {
+  name?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+}
+
+/** An open pull request as the merge reads it. */
+export interface GithubPullRequest {
+  number: number;
+  title: string;
+  body: string;
+  draft: boolean;
+  labels: string[];
+  /** The head branch. */
+  branch: string;
+  /** The head commit, which a merge pins. */
+  headSha: string;
+  /** The base branch. */
+  base: string;
+  /** Whether the head branch is of the client's repository, in any case; a fork's, or one the API did not name, is not. */
+  sameRepository: boolean;
+}
+
+/** One check run of a commit; `conclusion` is empty while it runs. */
+export interface CheckRun {
+  name: string;
+  status: string;
+  conclusion: string;
+}
+
+/** The check runs of a commit, as one page read them, and how many GitHub says there are. */
+export interface CheckRuns {
+  total: number;
+  runs: CheckRun[];
+}
+
+/** Who makes a call: the token, the fetch, the repository and the user agent. */
+interface Caller {
+  token: string;
+  fetch: typeof fetch;
+  repository: string;
+  userAgent: string;
+}
+
 /**
  * The calls the dispatcher makes, as a type a fake can implement: the private fields of
  * `GithubApi` make a fake unassignable to the class itself.
  */
 export type GithubClient = Pick<GithubApi, 'issue' | 'comments' | 'close' | 'comment' | 'addLabel' | 'removeLabel' | 'search'>;
 
+/** The reads of the merge, as a type a fake can implement, as `GithubClient` is for `GithubApi`. */
+export type PullsClient = Pick<GithubPulls, 'openPullRequests' | 'checkRuns'>;
+
 /** The client of the calls the dispatcher makes on GitHub, all of them on one repository. */
 export class GithubApi {
 
-  readonly #token: string;
-  readonly #fetch: typeof fetch;
+  readonly #caller: Caller;
   readonly #repository: string;
-  readonly #userAgent: string;
 
   /**
    * The client of one token on one repository.
@@ -133,10 +195,8 @@ export class GithubApi {
    * @param options - The repository and the user agent
    */
   constructor(token: string, fetchImpl: typeof fetch, options: GithubApiOptions) {
-    this.#token = token;
-    this.#fetch = fetchImpl;
-    this.#repository = `${options.repository.owner}/${options.repository.name}`;
-    this.#userAgent = options.userAgent;
+    this.#caller = callerOf(token, fetchImpl, options);
+    this.#repository = this.#caller.repository;
   }
 
   /**
@@ -237,59 +297,122 @@ export class GithubApi {
   }
 
   /**
-   * One call, with the token and the headers GitHub asks for. Never throws: a network failure, a
-   * status the API refused or a body that is not the JSON it promised comes back as the result.
+   * One call of this client.
    * @param path - The path, from the API's root
    * @param options - The method and the JSON body, a GET with neither by default
    * @param read - What the parsed response means for the caller
    * @returns The result
    */
   async #call<T>(path: string, options: {method?: string; body?: unknown;}, read: (payload: unknown) => T): Promise<GithubResult<T>> {
-    // Called with no `this`: a Worker's global fetch throws "Illegal invocation" as a method of the client.
-    const fetchImpl = this.#fetch;
-    let response: Response;
-    try {
-      response = await fetchImpl(`${API}${path}`, {
-        method: options.method ?? 'GET',
-        headers: {
-          Authorization: `Bearer ${this.#token}`,
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': this.#userAgent,
-          ...options.body === undefined ? {} : {'Content-Type': 'application/json'}
-        },
-        body: options.body === undefined ? undefined : JSON.stringify(options.body)
-      });
-    } catch(err) {
-      return {ok: false, status: 0, error: String(err)};
-    }
-    let text: string;
-    try {
-      text = await response.text();
-    } catch(err) {
-      return {ok: false, status: response.status, error: `unreadable body: ${String(err)}`};
-    }
-    if(!response.ok) {
-      return {
-        ok: false,
-        status: response.status,
-        error: text.slice(0, ERROR_LENGTH) || `HTTP ${response.status}`,
-        invalidCredential: refusesToken(response, text)
-      };
-    }
-    let payload: unknown;
-    try {
-      payload = text ? JSON.parse(text) : null;
-    } catch {
-      return {ok: false, status: response.status, error: `not JSON: ${text.slice(0, ERROR_LENGTH)}`};
-    }
-    try {
-      return {ok: true, status: response.status, data: read(payload)};
-    } catch(err) {
-      return {ok: false, status: response.status, error: `unexpected payload: ${String(err)}`};
-    }
+    return call(this.#caller, path, options, read);
   }
 
+}
+
+/** The reads of the merge: the open pull requests of a base, and the check runs of a commit. Never a write. */
+export class GithubPulls {
+
+  readonly #caller: Caller;
+
+  /**
+   * The reads of one token on one repository.
+   * @param token - The fine-grained token, which needs pull requests and checks read
+   * @param fetchImpl - The fetch to use, called with no `this`
+   * @param options - The repository and the user agent
+   */
+  constructor(token: string, fetchImpl: typeof fetch, options: GithubApiOptions) {
+    this.#caller = callerOf(token, fetchImpl, options);
+  }
+
+  /**
+   * The open pull requests into a base, oldest first: one page of a hundred, the oldest ones.
+   * @param base - The base branch
+   * @returns The pull requests
+   */
+  async openPullRequests(base: string): Promise<GithubResult<GithubPullRequest[]>> {
+    const repository = this.#caller.repository;
+    return call(this.#caller, `/repos/${repository}/pulls?state=open&base=${encodeURIComponent(base)}&sort=created&direction=asc&per_page=${PAGE}`, {}, payload => listOf(payload).map(each => readPullRequest(each, repository)));
+  }
+
+  /**
+   * The check runs of a commit, one page of a hundred, with the total GitHub counts.
+   * @param sha - The commit
+   * @returns The runs
+   */
+  async checkRuns(sha: string): Promise<GithubResult<CheckRuns>> {
+    return call(this.#caller, `/repos/${this.#caller.repository}/commits/${encodeURIComponent(sha)}/check-runs?per_page=${PAGE}`, {}, (payload) => {
+      const {total_count: total, check_runs: runs} = (payload ?? {}) as CheckRunsPayload;
+      return {total: typeof total === 'number' ? total : 0, runs: listOf(runs).map(each => readCheckRun(each))};
+    });
+  }
+
+}
+
+/**
+ * Who makes the calls of a client.
+ * @param token - The token
+ * @param fetchImpl - The fetch
+ * @param options - The repository and the user agent
+ * @returns The caller
+ */
+function callerOf(token: string, fetchImpl: typeof fetch, options: GithubApiOptions): Caller {
+  return {token, fetch: fetchImpl, repository: `${options.repository.owner}/${options.repository.name}`, userAgent: options.userAgent};
+}
+
+/**
+ * One call, with the token and the headers GitHub asks for. Never throws: a network failure, a
+ * status the API refused or a body that is not the JSON it promised comes back as the result.
+ * The only call of the module, and private to it.
+ * @param caller - The token, the fetch and the user agent
+ * @param path - The path, from the API's root
+ * @param options - The method and the JSON body, a GET with neither by default
+ * @param read - What the parsed response means for the caller
+ * @returns The result
+ */
+async function call<T>(caller: Caller, path: string, options: {method?: string; body?: unknown;}, read: (payload: unknown) => T): Promise<GithubResult<T>> {
+  // Called with no `this`: a Worker's global fetch throws "Illegal invocation" as a method of the client.
+  const fetchImpl = caller.fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(`${API}${path}`, {
+      method: options.method ?? 'GET',
+      headers: {
+        Authorization: `Bearer ${caller.token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': caller.userAgent,
+        ...options.body === undefined ? {} : {'Content-Type': 'application/json'}
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body)
+    });
+  } catch(err) {
+    return {ok: false, status: 0, error: String(err)};
+  }
+  let text: string;
+  try {
+    text = await response.text();
+  } catch(err) {
+    return {ok: false, status: response.status, error: `unreadable body: ${String(err)}`};
+  }
+  if(!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      error: text.slice(0, ERROR_LENGTH) || `HTTP ${response.status}`,
+      invalidCredential: refusesToken(response, text)
+    };
+  }
+  let payload: unknown;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    return {ok: false, status: response.status, error: `not JSON: ${text.slice(0, ERROR_LENGTH)}`};
+  }
+  try {
+    return {ok: true, status: response.status, data: read(payload)};
+  } catch(err) {
+    return {ok: false, status: response.status, error: `unexpected payload: ${String(err)}`};
+  }
 }
 
 /**
@@ -351,4 +474,36 @@ function listOf(value: unknown): unknown[] {
 
 function stringOf(value: unknown): string {
   return typeof value === 'string' ? value : '';
+}
+
+/**
+ * A pull request as the API listed it, the fields it did not spell out left at their empty value.
+ * @param payload - The pull request
+ * @param repository - The client's repository, `owner/name`
+ * @returns The pull request
+ */
+function readPullRequest(payload: unknown, repository: string): GithubPullRequest {
+  const {number, title, body, draft, labels, head, base} = (payload ?? {}) as PullRequestPayload;
+  const headRepository = stringOf(head?.repo?.full_name).toLowerCase();
+  return {
+    number: typeof number === 'number' ? number : 0,
+    title: stringOf(title),
+    body: stringOf(body),
+    draft: draft === true,
+    labels: labelNames(labels),
+    branch: stringOf(head?.ref),
+    headSha: stringOf(head?.sha),
+    base: stringOf(base?.ref),
+    sameRepository: headRepository !== '' && headRepository === repository.toLowerCase()
+  };
+}
+
+/**
+ * A check run as the API answered it.
+ * @param payload - The run
+ * @returns The run
+ */
+function readCheckRun(payload: unknown): CheckRun {
+  const {name, status, conclusion} = (payload ?? {}) as CheckRunPayload;
+  return {name: stringOf(name), status: stringOf(status), conclusion: stringOf(conclusion)};
 }

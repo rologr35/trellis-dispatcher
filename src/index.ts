@@ -17,4 +17,5 @@ export * from './events';
 export * from './notifier';
 export * from './messages';
 export * from './holds';
+export * from './merge';
 export * from './dispatcher';

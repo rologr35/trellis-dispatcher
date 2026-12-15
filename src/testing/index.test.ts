@@ -1,7 +1,7 @@
 import {describe, expect, it} from 'vitest';
 import {GithubApi} from '../github/api';
 import {verifySignature} from '../github/webhook';
-import {FakeGithub, recordingFetch, signedWebhook} from './index';
+import {FakeGithub, githubPullRequest, recordingFetch, signedWebhook} from './index';
 
 const OPTIONS = {repository: {owner: 'owner', name: 'repo'}, userAgent: 'trellis-dispatcher-test'};
 
@@ -27,6 +27,25 @@ describe('FakeGithub', () => {
     expect(await github.addLabel(1, 'x')).toMatchObject({ok: false, status: 401, invalidCredential: true});
     expect(await github.removeLabel(1, 'x')).toMatchObject({ok: false, status: 500});
     expect((await github.removeLabel(1, 'x')).invalidCredential).toBe(false);
+  });
+
+  it('answers the open pull requests of a base and the check runs of a head, recording each call', async () => {
+    const runs = {total: 1, runs: [{name: 'test', status: 'completed', conclusion: 'success'}]};
+    const github = new FakeGithub({pullRequests: [{number: 20, branch: '7-x'}, {number: 21, base: 'develop'}], checkRuns: {abc: runs}});
+    expect((await github.openPullRequests('main')).data).toEqual([githubPullRequest({number: 20, branch: '7-x'})]);
+    expect((await github.checkRuns('abc')).data).toEqual(runs);
+    expect((await github.checkRuns('def')).data).toEqual({total: 0, runs: []});
+    expect(github.calls).toEqual([
+      {method: 'openPullRequests', args: ['main']},
+      {method: 'checkRuns', args: ['abc']},
+      {method: 'checkRuns', args: ['def']}
+    ]);
+  });
+
+  it('fails the reads of the merge it is told to', async () => {
+    const github = new FakeGithub({failing: {checkRuns: 403, openPullRequests: 500}});
+    expect(await github.checkRuns('abc')).toMatchObject({ok: false, status: 403, invalidCredential: true});
+    expect(await github.openPullRequests('main')).toMatchObject({ok: false, status: 500});
   });
 
   it('flags a 403 as an invalid credential, unless the failure says otherwise', async () => {
