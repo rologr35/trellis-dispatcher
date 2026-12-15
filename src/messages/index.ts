@@ -89,6 +89,7 @@ export interface Words {
   quotaHold(run: string, fires: number, hours: number): string;
   quotaUnreadable(run: string): string;
   chainFailed(run: string, failure: string): string;
+  chainStartFailed(failure: string): string;
 }
 
 /** What a catalogue reads of the configuration. */
@@ -152,6 +153,8 @@ export interface Messages {
   quotaUnreadable(): string;
   /** An issue the chain could not put the run label on. */
   chainFailed(subject: Subject, failure: string): string;
+  /** An issue the chain could not start by firing it: a release or the chain label's removal failed. */
+  chainStartFailed(subject: Subject, failure: string): string;
 }
 
 /**
@@ -230,7 +233,8 @@ export function messages(config: MessageConfig): Messages {
     mergeFailed: (pull, issue, title, reason) => lines(words.mergeFailed(pull, reason, title), words.delivers(issue), words.mergeByHand, pullLink(pull)),
     quotaHold: (fires, hours) => words.quotaHold(run, fires, hours),
     quotaUnreadable: () => words.quotaUnreadable(run),
-    chainFailed: (subject, failure) => lines(`${name(subject)}: ${words.chainFailed(run, failure)}`, link(subject.issue))
+    chainFailed: (subject, failure) => lines(`${name(subject)}: ${words.chainFailed(run, failure)}`, link(subject.issue)),
+    chainStartFailed: (subject, failure) => lines(`${name(subject)}: ${words.chainStartFailed(failure)}`, link(subject.issue))
   };
 }
 

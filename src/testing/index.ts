@@ -340,6 +340,9 @@ export class FakeGithub implements GithubClient, PullsClient {
   /** The issues `close` closed. */
   readonly #closed = new Set<number>();
 
+  /** The assignees of each issue `removeAssignees` changed, as it left them. */
+  readonly #assignees = new Map<number, string[]>();
+
   /**
    * A client over some data.
    * @param data - What it answers
@@ -389,6 +392,14 @@ export class FakeGithub implements GithubClient, PullsClient {
     });
   }
 
+  async removeAssignees(issue: number, logins: readonly string[]): Promise<GithubResult<null>> {
+    return this.#answer('removeAssignees', [issue, logins], () => {
+      const current = this.#assignees.get(issue) ?? [...this.#data.issues?.[issue]?.assignees ?? []];
+      this.#assignees.set(issue, current.filter(login => !logins.includes(login)));
+      return null;
+    });
+  }
+
   async search(query: string, pages = 1): Promise<GithubResult<GithubIssue[]>> {
     return this.#answer('search', [query, pages], () => (this.#data.searchByQuery ? this.#byQuery(query) : (this.#data.search ?? []).map(each => githubIssue(each))));
   }
@@ -422,13 +433,16 @@ export class FakeGithub implements GithubClient, PullsClient {
   }
 
   /**
-   * An issue as it stands now: its data, its labels as the calls left them, closed if `close` closed it.
+   * An issue as it stands now: its data, its labels and assignees as the calls left them, closed if
+ * `close` closed it.
    * @param issue - The issue number
    * @param fields - Its data
    * @returns The issue
    */
   #held(issue: number, fields: Partial<GithubIssue>): GithubIssue {
-    return githubIssue({number: issue, ...fields, labels: [...this.#labelsOf(issue) ?? fields.labels ?? []], ...this.#closed.has(issue) ? {open: false} : {}});
+    const assignees = this.#assignees.get(issue);
+    const assigned = assignees === undefined ? {} : {assignees: [...assignees], assigned: assignees.length > 0};
+    return githubIssue({number: issue, ...fields, labels: [...this.#labelsOf(issue) ?? fields.labels ?? []], ...assigned, ...this.#closed.has(issue) ? {open: false} : {}});
   }
 
   /**

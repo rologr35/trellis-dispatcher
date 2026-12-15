@@ -76,8 +76,11 @@ export const CHAIN_DELIVERY_PREFIX = 'chain:';
 /** An issue the chain put the run label on. */
 export const OUTCOME_CHAINED = 'chained';
 
-/** An issue the chain could not put the run label on, which stays queued. */
+/** An issue the chain could not put the run label on, or could not start by firing it, which stays as it was. */
 export const OUTCOME_CHAIN_FAILED = 'chain failed';
+
+/** An issue a start by firing found already taken: the chain label it read was gone, so another start took it. */
+export const OUTCOME_CHAIN_TAKEN = 'chain taken';
 
 /**
  * The `ref` of the rows the chain writes about an issue, with no `issue`, so that none of them ends

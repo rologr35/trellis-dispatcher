@@ -366,3 +366,13 @@ describe('chainFailed', () => {
     expect(en.chainFailed({issue: 7}, 'addLabel 500 busy')).toBe(`#7: the chain could not put autonomy-run on (addLabel 500 busy); it stays queued, and the next run end or tick tries again\n${URL_7}`);
   });
 });
+
+describe('chainStartFailed', () => {
+  it('es', () => {
+    expect(es.chainStartFailed({issue: 7}, 'removeAssignees 500 busy')).toBe(`#7: la cadena no pudo arrancarlo (removeAssignees 500 busy); queda como estaba y se reintenta al terminar una corrida o en el próximo tick\n${URL_7}`);
+  });
+
+  it('en', () => {
+    expect(en.chainStartFailed({issue: 7}, 'removeAssignees 500 busy')).toBe(`#7: the chain could not start it (removeAssignees 500 busy); it stays as it was, and the next run end or tick tries again\n${URL_7}`);
+  });
+});

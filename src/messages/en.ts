@@ -47,5 +47,6 @@ export const en: Words = {
   mergeByHand: 'A person merges it, or a push tries again',
   quotaHold: (run, fires, hours) => `The dispatcher does not fire ${run}: the quota of ${fires} fires in ${hours} h is spent. Put ${run} back once the window frees.`,
   quotaUnreadable: run => `A quota is configured, but the log cannot count fires (its store has no countFires): ${run} fires nothing and the chain does not move`,
-  chainFailed: (run, failure) => `the chain could not put ${run} on (${failure}); it stays queued, and the next run end or tick tries again`
+  chainFailed: (run, failure) => `the chain could not put ${run} on (${failure}); it stays queued, and the next run end or tick tries again`,
+  chainStartFailed: failure => `the chain could not start it (${failure}); it stays as it was, and the next run end or tick tries again`
 };

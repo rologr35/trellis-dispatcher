@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.7.0
+npm install github:rologr35/trellis-dispatcher#v0.8.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -70,7 +70,7 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 
 `quota` caps the fires of the routines of `routines.executor`: `{fires, windowHours}`, at most `fires` (whole, positive) in any `windowHours` (positive). Without it, there is no cap.
 
-`chain` turns on the continuous mode: `{label, maxInFlight}`. `label` queues an issue, and must differ from the run label, the human label, every not-ready label and every class label. `maxInFlight` (default 1, whole and positive) is how many executor fires may be open when the chain starts one. Without it, nothing is chained. See [The continuous mode and the quota](#the-continuous-mode-and-the-quota).
+`chain` turns on the continuous mode: `{label, maxInFlight, startBy}`. `label` queues an issue, and must differ from the run label, the human label, every not-ready label and every class label. `maxInFlight` (default 1, whole and positive) is how many executor fires may be open when the chain starts one. `startBy` (`'label'` or `'fire'`, absent reads as `'label'`) is how the chain starts an issue: by putting the run label on, or by firing an issue that already carries it. Without `chain`, nothing is chained. See [The continuous mode and the quota](#the-continuous-mode-and-the-quota).
 
 `timings` set the cadence of the scheduled passes:
 
@@ -175,19 +175,23 @@ Either is logged as `wait withdrawn` and alerted; when that row cannot be writte
 **The quota.** With `quota`, a run label is held right before its fire, after the core's holds, `hooks.hold` and the `targets` check, when the fires of the executor routines started within the last `windowHours` reach `fires`. It is logged `quota: <n> fires in <h> h`:
 
 - without `chain`, the run label is taken off and a comment says to put it back once the window frees;
-- with `chain`, the run label is swapped for `chain.label`, with no comment, so the chain starts it once the window frees; but for a class of `labels.humanOnlyClasses`, which the chain never starts, it is taken off with the comment.
+- with `chain`, the run label is swapped for `chain.label`, with no comment, so the chain starts it once the window frees; with `chain.startBy: 'fire'` the run label stays on and `chain.label` is put beside it, since that chain fires what carries both; but for a class of `labels.humanOnlyClasses`, which the chain never starts, it is taken off with the comment.
 
 A retry of a refused fire counts once it fires, but is not checked: its first fire was. The count is `EventStore.countFires`. A store of your own without it cannot count, so every run label under a quota is skipped as `quota unreadable`, with no write on GitHub, alerted once a day; the chain then moves nothing, and alerts the same, once a day.
 
-**The chain.** With `chain`, a person (or a routine of yours) queues an issue by putting `chain.label` on it. When a run ends (its report on `POST /runs/finish`, a stop mark, the run label taken off, its pull request opened or labelled as `pullRequest.closeOn` says) and on every cron tick, the core advances the chain. A report whose fire a GitHub event already closed does not advance it again. Each advance:
+**The chain.** With `chain`, a person (or a routine of yours) queues an issue by putting `chain.label` on it, or your `hooks.chainQueue` answers the queue from your own store. When a run ends (its report on `POST /runs/finish`, a stop mark, the run label taken off, its pull request opened or labelled as `pullRequest.closeOn` says) and on every cron tick, the core advances the chain. A report whose fire a GitHub event already closed does not advance it again. Each advance:
 
-1. It takes `chain.label` off any open issue that carries both it and the run label, as read now: a removal an earlier advance could not make.
+1. With `startBy: 'label'`, it takes `chain.label` off any open issue that carries both it and the run label, as read now: a removal an earlier advance could not make. With `'fire'` an issue that carries both is the queue, and nothing is repaired.
 2. It stops when `maxInFlight` executor fires are open. A fire `sweepUnclosed` already alerted as dead is not counted.
 3. It stops when the quota is spent, or cannot be counted.
-4. It searches the queue, oldest first, leaving out the issues that carry the run label, the human label or a class of `labels.humanOnlyClasses`: those wait for a person. It reads the hits again in that order, and starts the first that still carries `chain.label`, not the run label, and that the run label would fire: open, unassigned, no not-ready label, one class with an executor routine. A hit that fails this stays queued and does not block the ones behind it.
-5. It puts the run label on, then takes `chain.label` off, so a failure between the two leaves both labels, which the next advance repairs. It logs `chained` under the ref `chain#<n>`, with no `issue`, so the row ends no wait for a dependency. A put that fails is logged `chain failed` and alerted once a day per issue; the issue stays queued.
+4. The queue: the entries of `hooks.chainQueue`, if given, in its order, then the core's search (an issue the hook already named is not tried twice), oldest first, of `chain.label`, leaving out the human label and the classes of `labels.humanOnlyClasses` (those wait for a person), and with `'label'` the issues that carry the run label, with `'fire'` those that do not. A hook that throws is logged and ends the advance: the search would start another queue.
+5. The pick: each entry is read again, in order, and the first that may start is picked. It is an issue of no class only a person starts, still carrying `chain.label` when the search listed it (an entry of your hook need not). With `'label'` it does not carry the run label, and the run label would fire it: open, unassigned, no not-ready label, one class with an executor routine. With `'fire'` it carries the run label, the run label as read fires it, no executor fire of it is still open (a person may have labelled it meanwhile), and `hooks.brake`, asked with the issue as the start will fire it (without `chain.label`, and unassigned when its entry releases every assignee), lets it go: a refusal (or a brake that throws) passes it over before any write, its labels as they were. An entry that fails this stays where it is and does not block the ones behind it.
+6. `hooks.chainBrake(issue, ctx, now)`, if given, on the picked issue, before any write: a reason starts nothing on this advance, logged to the console with no row; a brake that throws counts as a reason.
+7. The start, under the claim `chain:<n>:<moment>`:
+   - `'label'`: it puts the run label on, then takes `chain.label` off, so a failure between the two leaves both labels, which the next advance repairs. It logs `chained` under the ref `chain#<n>`, with no `issue`, so the row ends no wait for a dependency. A put that fails is logged `chain failed` and alerted once a day per issue; the issue stays queued. The run label's own delivery then fires the issue through the normal path: the brake, the read, the holds, the quota and `targets`. The label is put with the core's token, so the delivery's sender, and the routine `targets` picks, is that token's owner, as for `start: 'label'`.
+   - `'fire'`: it takes `chain.label` off; it takes off the logins the entry names in `release` (see below) and reads the issue again; then it runs the run label's path on the issue as read, as a delivery would: the read, the holds, `hooks.hold`, `targets` (asked with no actor), the quota and the fire; `hooks.brake` is not asked again, since the pick asked it, but for the class the issue carries now when it changed since. A `chain.label` that the pick read and that is already gone when the start takes it off (another advance's start took the issue, or a person unqueued it) ends the start before any write, logged `chain taken` with no alert. Its row, `fire` or `skip`, carries the issue under the chain's claim. A release, a read or a removal of `chain.label` that fails is logged `chain failed` under the ref `chain#<n>`, alerted once a day per issue, and fires nothing. A failed removal of `chain.label` leaves the issue as it was; a failed release or read leaves it without `chain.label`, which only an entry of your queue can reach, and your queue lists it again. A quota hold inside the path puts `chain.label` back, so the issue stays queued; a hold of the core (a dependency, a gate, a plan) takes the run label off, as for a person's label; any other skip keeps the run label without `chain.label`. Either way the issue leaves the core's queue.
 
-The run label's own delivery then fires the issue through the normal path: the brake, the read, the holds, the quota and `targets`. The label is put with the core's token, so the delivery's sender, and the routine `targets` picks, is that token's owner, as for `start: 'label'`.
+**Your own queue and brake.** `hooks.chainQueue(ctx, now)` answers the entries to try first as `ChainEntry[]`, `{issue, release?}`, from your own store and in your own order; the core's search of `chain.label` follows them, so an issue the quota queued is not lost. Null is the same as no entries. `release` names the logins of a run's claim, for a run a usage limit cut that left its issue assigned to the run's account with the run label on: with `startBy: 'fire'`, an issue whose every assignee is among them reads as unassigned, and the start takes them off (`GithubApi.removeAssignees`, the token's issues write) before it fires. An issue assigned to anyone else is passed over. `release` is not read with `'label'`: a cut run keeps the run label, so a resume needs `'fire'`. `hooks.chainBrake(issue, ctx, now)` pauses the chain on your own readings, such as a plan's usage or a spend ceiling. The core does not know that a run was cut, nor when a limit resets: your store records it (`hooks.onFinish`) and answers the entry when it is time.
 
 What to know:
 
@@ -197,7 +201,11 @@ What to know:
 - A chained issue a hold stops (a dependency, a gate, `hooks.hold`) loses its run label, and leaves the queue: `start: 'label'` resumes a dependency hold, a person the rest. One `hooks.brake` skips, whose plan no trusted author wrote, or whose routine has no target, keeps the run label and leaves the queue too, as a person's run label does today. A brake that skips for a passing reason can put `chain.label` back itself.
 - A quota hold with `chain` whose removal of the run label fails is alerted as any hold write; the next advance then takes `chain.label` off, and a person takes the run label off.
 - To stop the chain, take `chain.label` off the queue, or `chain` out of the configuration. A stop mark or a run label taken off ends its run, which starts the next queued issue.
-- On a webhook or the finish route, an advance adds up to two searches and the reads of the hits to the answer. An advance that fails there is logged, and the answer stands.
+- On a webhook or the finish route, an advance adds up to two searches and the reads of the hits to the answer, whatever `hooks.passes` says. With `'fire'` a start adds the reads of a run label's path there too: the thread, the holds' reads, the quota count, the fire, its session comment and the label removal. An advance that fails there is logged, and the answer stands.
+- With `'fire'`, a run a person starts by its run label on an issue that carries `chain.label` takes `chain.label` off right before its fire, so the chain does not fire it again once that run ends. Two advances at once can still start one entry of your queue twice when its issue lacks `chain.label`: the chain label's removal is what tells them apart. A person who takes the run label off and puts it back while a chain start of that issue is in flight (seconds) can fire it twice too.
+- An issue your queue keeps answering is tried on every advance, one row each, when a missing target or a skip leaves it startable: your queue reads the log to leave it out.
+- A fire the chain starts has no actor, so `targets` picks the routine's own target, not a person's.
+- A brake that answers a reason stops the chain with no row and no alert: your brake alerts it.
 
 ## The scheduled passes
 
@@ -238,6 +246,8 @@ Then come `hooks.passes`, in the order they are registered. `advanceChain` and `
 | `onFinish` | A routine's report, after the core logged it. |
 | `mergeVeto` | A pull request the rule of the merge accepts, before `merge`: a reason leaves it to a person. |
 | `merge` | The merge of the pull request the core picked, with your own token: `{ok: true}`, or `{ok: false, reason, then?}`. Required with `merge` in the configuration. |
+| `chainQueue` | Each advance of the chain, once a slot is free and the quota allows: the entries to try first, as `{issue, release?}[]`, before the core's search. See [The continuous mode and the quota](#the-continuous-mode-and-the-quota). |
+| `chainBrake` | Each start of the chain, once an issue is picked and before any write: a reason starts nothing on that advance. |
 | `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`, and the names `'advanceChain'` and `'mergeReady'` to place those core passes among them. |
 
 The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log; `telegramFromEnv` sends to a Telegram chat (see [Alerts to Telegram](#alerts-to-telegram)). Every alert and comment text is in `src/messages/`, in `en` and `es`.
@@ -454,6 +464,7 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_QUOTA_UNREADABLE` | `quota unreadable` |
 | `OUTCOME_CHAINED` | `chained` |
 | `OUTCOME_CHAIN_FAILED` | `chain failed` |
+| `OUTCOME_CHAIN_TAKEN` | `chain taken` |
 <!-- /outcomes -->
 
 `HOLD_WAITING`, `HOLD_GATE`, `HOLD_PLAN` and `HOLD_QUOTA` are prefixes: the rest of the outcome names the dependencies, the gates, what the plan lacks, or the quota. `HOLD_NO_GATES_LINE` only ever ends an outcome, and `HOLD_NO_GATES` is a whole one. A skip for another reason, such as a class with no routine, logs that reason as its outcome. A finish logs the outcome its routine reported.
@@ -477,13 +488,26 @@ const response = await dispatcher.fetch(request, {GITHUB_WEBHOOK_SECRET: 'webhoo
 
 The core never merges by itself. It holds no merge token. Its GitHub clients have no call that merges, updates a branch, writes a variable, or talks GraphQL, so it cannot do any of those by construction. A suite drives every delivery, route and pass through the real clients and asserts that no request reached `/merge` or `/graphql`. With `merge` in the configuration, the core picks a pull request and your `hooks.merge` merges it, with your own token.
 
-It never starts an issue nobody labelled. It puts the run label itself only on an issue it held for a dependency, when `start` is `label`, and, with `chain`, on an issue queued with `chain.label` by a person or by a routine of yours. Neither puts it on an issue of a class in `labels.humanOnlyClasses`, nor on one that carries the human label.
+It never starts an issue nobody labelled. It puts the run label itself only on an issue it held for a dependency, when `start` is `label`, and, with `chain`, on an issue queued with `chain.label` by a person, by a routine of yours or by your `hooks.chainQueue`. Neither puts it on an issue of a class in `labels.humanOnlyClasses`, nor on one that carries the human label. With `chain.startBy: 'fire'` it fires, at the chain's moment, an issue a person or your brake left with the run label on, and puts no run label. The only assignees it takes off an issue are the logins your `hooks.chainQueue` names in `release`.
 
 It writes no comment about the state of a run beyond its holds and, with `sessionComment`, the session's link.
 
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.8.0
+
+No new migration.
+
+- `chain.startBy: 'fire'`: the chain fires a queued issue that already carries the run label, through the run label's path, with no label put. Its queue is `chain.label` plus the run label; a quota hold keeps the run label and puts `chain.label` on.
+- `hooks.chainQueue`: the chain's queue from your own store, as `ChainEntry[]` (`{issue, release?}`); `release` names the logins a `'fire'` start takes off a cut run's issue.
+- `hooks.chainBrake`: asked before each start of the chain; a reason starts nothing.
+- `GithubApi.removeAssignees`; `GithubClient` takes it as optional.
+- The `chainStartFailed` message, in `en` and `es`.
+- `holdRun` takes `{keepRun}`.
+
+What a 0.7.0 consumer changes: nothing; without `chain.startBy` and the two hooks the chain does what 0.7.0 did. A fake `GithubClient` of its own still compiles; a queue that releases logins needs `removeAssignees` on its client.
 
 ### 0.7.0
 

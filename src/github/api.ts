@@ -213,9 +213,10 @@ interface Caller {
 
 /**
  * The calls the dispatcher makes, as a type a fake can implement: the private fields of
- * `GithubApi` make a fake unassignable to the class itself.
+ * `GithubApi` make a fake unassignable to the class itself. `removeAssignees` is optional, so a fake
+ * written before it still compiles; a chain start that releases a claim needs it.
  */
-export type GithubClient = Pick<GithubApi, 'issue' | 'comments' | 'close' | 'comment' | 'addLabel' | 'removeLabel' | 'search'>;
+export type GithubClient = Pick<GithubApi, 'issue' | 'comments' | 'close' | 'comment' | 'addLabel' | 'removeLabel' | 'search'> & Partial<Pick<GithubApi, 'removeAssignees'>>;
 
 /**
  * The reads of the merge, as a type a fake can implement, as `GithubClient` is for `GithubApi`. The
@@ -310,6 +311,17 @@ export class GithubApi {
    */
   async removeLabel(issue: number, label: string): Promise<GithubResult<null>> {
     return this.#call(`/repos/${this.#repository}/issues/${issue}/labels/${encodeURIComponent(label)}`, {method: 'DELETE'}, () => null);
+  }
+
+  /**
+   * Takes logins off the assignees of an issue, leaving the others: the chain's release of a run's
+   * claim, for the logins a consumer's queue names.
+   * @param issue - The issue number
+   * @param logins - The logins to take off
+   * @returns Whether they were taken off
+   */
+  async removeAssignees(issue: number, logins: readonly string[]): Promise<GithubResult<null>> {
+    return this.#call(`/repos/${this.#repository}/issues/${issue}/assignees`, {method: 'DELETE', body: {assignees: logins}}, () => null);
   }
 
   /**
