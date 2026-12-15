@@ -327,11 +327,47 @@ describe('the pull request reads of the merge', () => {
     expect(await pulls.checkRuns('abc')).toMatchObject({ok: false, status: 403, invalidCredential: true});
   });
 
+  it('reads the workflow runs of a commit and their total', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({total_count: 2, workflow_runs: [
+      {id: 11, name: 'Check', event: 'pull_request', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:00:00Z', head_sha: 'abc'},
+      {id: 12, name: 'Check', event: 'push', status: 'in_progress', conclusion: null, created_at: '2026-12-01T10:01:00Z'}
+    ]}));
+    const result = await pulls.workflowRuns('a b');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(urlOf(url)).toBe('https://api.github.com/repos/owner/repo/actions/runs?head_sha=a%20b&per_page=100');
+    expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${TOKEN}`);
+    expect(result).toEqual({ok: true, status: 200, data: {total: 2, runs: [
+      {id: 11, name: 'Check', event: 'pull_request', status: 'completed', conclusion: 'success', createdAt: '2026-12-01T10:00:00Z'},
+      {id: 12, name: 'Check', event: 'push', status: 'in_progress', conclusion: '', createdAt: '2026-12-01T10:01:00Z'}
+    ]}});
+  });
+
+  it('reads the jobs of a workflow run as check runs, with their total', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({total_count: 2, jobs: [
+      {name: 'Unit tests', status: 'completed', conclusion: 'success'},
+      {name: 'e2e', status: 'queued', conclusion: null}
+    ]}));
+    const result = await pulls.workflowJobs(11);
+    expect(urlOf(fetchMock.mock.calls[0][0])).toBe('https://api.github.com/repos/owner/repo/actions/runs/11/jobs?per_page=100');
+    expect(result).toEqual({ok: true, status: 200, data: {total: 2, runs: [
+      {name: 'Unit tests', status: 'completed', conclusion: 'success'},
+      {name: 'e2e', status: 'queued', conclusion: ''}
+    ]}});
+  });
+
+  it('answers a token refused for the workflow reads as the issue client does', async () => {
+    fetchMock.mockImplementation(async () => new Response('Resource not accessible by personal access token', {status: 403}));
+    expect(await pulls.workflowRuns('abc')).toMatchObject({ok: false, status: 403, invalidCredential: true});
+    expect(await pulls.workflowJobs(11)).toMatchObject({ok: false, status: 403, invalidCredential: true});
+  });
+
   it('only reads: no merge, no branch update, no variable, no GraphQL', async () => {
     await pulls.openPullRequests('main');
     await pulls.checkRuns('abc');
+    await pulls.workflowRuns('abc');
+    await pulls.workflowJobs(11);
     const methods = Object.getOwnPropertyNames(GithubPulls.prototype).filter(name => name !== 'constructor');
-    expect(methods.sort()).toEqual(['checkRuns', 'openPullRequests']);
+    expect(methods.sort()).toEqual(['checkRuns', 'openPullRequests', 'workflowJobs', 'workflowRuns']);
     for(const [input, init] of fetchMock.mock.calls) {
       expect(init?.method).toBe('GET');
       expect(urlOf(input)).not.toMatch(/\/merge|\/graphql|update-branch|\/variables/);

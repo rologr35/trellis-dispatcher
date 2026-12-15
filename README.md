@@ -9,7 +9,7 @@ The core never merges by itself. With `merge` in its configuration, it picks a r
 The package is the TypeScript sources, installed from git at a tag. There is no build step: Wrangler and Vitest compile it from `node_modules`.
 
 ```bash
-npm install github:rologr35/trellis-dispatcher#v0.6.1
+npm install github:rologr35/trellis-dispatcher#v0.7.0
 npm install --save-dev wrangler @cloudflare/workers-types
 ```
 
@@ -66,7 +66,7 @@ The template reads `repository`, `labels.run`, `labels.notReady`, `locale` and `
 
 `noGates` says which words of a `Gates:` line name no gate, read as `amendmentHeading` is. Without it, the none words of the locale count (see [Holds](#holds)). A project whose own guard counts only `ninguno` gives `/^ninguno$/i`, so the core never fires a plan that guard holds.
 
-`merge` lets the core pick a ready pull request for `hooks.merge` to merge: `{base, classes, checks}`. Without it, the core reads no pull request and merges nothing. See [Merging a ready pull request](#merging-a-ready-pull-request).
+`merge` lets the core pick a ready pull request for `hooks.merge` to merge: `{base, classes, checks}`, and optionally `claimedBy`, `workflow`, `label` and `candidates`. Without it, the core reads no pull request and merges nothing. See [Merging a ready pull request](#merging-a-ready-pull-request).
 
 `quota` caps the fires of the routines of `routines.executor`: `{fires, windowHours}`, at most `fires` (whole, positive) in any `windowHours` (positive). Without it, there is no cap.
 
@@ -96,7 +96,7 @@ Every secret is a Worker secret, set with `npx wrangler secret put <NAME>`. The 
 | Secret | What it is |
 |---|---|
 | `GITHUB_WEBHOOK_SECRET` | The secret of the GitHub webhook; `POST /github` checks its signature. |
-| `GITHUB_TOKEN` | A fine-grained token to the one repository: issues read and write, pull requests read, metadata read, and, with `merge`, checks read. Without it, a run label is logged as `no github token` and nothing fires. |
+| `GITHUB_TOKEN` | A fine-grained token to the one repository: issues read and write, pull requests read, metadata read, and, with `merge`, checks read (with `merge.workflow`, actions read instead). Without it, a run label is logged as `no github token` and nothing fires. |
 | `FINISH_SECRET` | The bearer of `POST /runs/finish` and `POST /runs/waiting`. Every routine holds it. |
 | `FIRE_URL_<ROUTINE>__<LOGIN>`, `FIRE_TOKEN_<ROUTINE>__<LOGIN>` | The fire URL and token of one person's routine. |
 | `FIRE_URL_<ROUTINE>`, `FIRE_TOKEN_<ROUTINE>` | The routine's fire URL and token when the person who labelled has none of their own. |
@@ -214,7 +214,7 @@ What to know:
 6. `advanceChain`, only with `chain`: starts the next queued issue (see [The continuous mode and the quota](#the-continuous-mode-and-the-quota)).
 7. `mergeReady`, only with `merge`: hands one ready pull request to `hooks.merge` (see [Merging a ready pull request](#merging-a-ready-pull-request)).
 
-Then come `hooks.passes`, in the order they are registered. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
+Then come `hooks.passes`, in the order they are registered. `advanceChain` and `mergeReady`, named among them as strings (`passes: [mine, 'mergeReady']`), run there instead of at their own place, so your heavier passes can come first; a name of a pass the configuration does not run is passed over, and `createDispatcher` throws on another name, or one given twice. A pass that throws is logged, and the next pass runs. A token GitHub refuses is alerted at most once a day.
 
 ## Hooks
 
@@ -237,8 +237,8 @@ Then come `hooks.passes`, in the order they are registered. A pass that throws i
 | `onLabelClose` | A pull request labelled `closeOn.label` that closes a fire, with that fire, before the finish alert: a text ends the alert. |
 | `onFinish` | A routine's report, after the core logged it. |
 | `mergeVeto` | A pull request the rule of the merge accepts, before `merge`: a reason leaves it to a person. |
-| `merge` | The merge of the pull request the core picked, with your own token. Required with `merge` in the configuration. |
-| `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`. |
+| `merge` | The merge of the pull request the core picked, with your own token: `{ok: true}`, or `{ok: false, reason, then?}`. Required with `merge` in the configuration. |
+| `passes` | The consumer's own passes of a cron tick, `{name, run(ctx, now)}`, and the names `'advanceChain'` and `'mergeReady'` to place those core passes among them. |
 
 The notifier is where alerts go: `{send(message)}`, answering `{ok, error?}`. It never throws. The default, `consoleNotifier`, writes to the Worker's log; `telegramFromEnv` sends to a Telegram chat (see [Alerts to Telegram](#alerts-to-telegram)). Every alert and comment text is in `src/messages/`, in `en` and `es`.
 
@@ -337,30 +337,61 @@ The keys of `merge`:
 
 - `base`: the only base branch merged into.
 - `classes`: the classes whose pull requests may be merged. Each maps to `true`, or to a mark the pull request body must match: a RegExp, or its source, read as `amendmentHeading` is. A class of `labels.humanOnlyClasses` is refused.
-- `checks`: the check runs that must be on the head and successful. Never empty, so a check not created yet is never read as green.
+- `checks`: the check runs that must be on the head and successful, or, with `workflow`, the jobs of its run. Never empty, so a check not created yet is never read as green.
+- `claimedBy` (optional): the logins whose assignment is a run's claim, such as the account your executor assigns an issue to before it starts. An issue whose every assignee is among them, compared without case, reads as unassigned. Without it, any assignee refuses the issue.
+- `workflow` (optional): the name of a workflow. With it, the checks are read through the Actions API instead of check runs: the runs of the head named `workflow`, whatever their event, and among them the latest (by creation, then id), passing over one concluded `cancelled` (a concurrency group) or `skipped` (an event whose jobs did not apply) while another remains; then that run's jobs, each read as a check run of its name. A run that goes on reads as pending, unless a job already failed: a job that waits on another may be listed late, so only a completed run is green. It asks the token for actions read instead of checks read, and two reads a head instead of one.
+- `label` (optional): a label the pull request must carry, checked before any read, so older pull requests of other work take no look-up and no read. Without it, no label is needed.
+- `candidates` (optional): how many pull requests one tick reads whole at most, whole, positive and at most `MERGE_LOOKUPS` (20). Without it, `MERGE_CANDIDATES` (5).
 
 `readConfig` refuses a malformed key by its path, and `createDispatcher` throws when `merge` is given without `hooks.merge`.
 
-On each tick, the pass `mergeReady` lists the open pull requests into `base`, oldest first, one page of a hundred. It reads at most `MERGE_CANDIDATES` (5) of them, and passes over a head it already tried before any read. A pull request is merged when, in this order:
+On each tick, the pass `mergeReady` lists the open pull requests into `base`, oldest first, one page of a hundred: `label` filters within that page, so a labelled pull request behind a hundred older open ones is not listed. It reads at most `candidates` of them, and passes over a head it already tried before any read, but one `hooks.merge` asked to retry. A pull request is merged when, in this order:
 
-1. it is not a draft, carries neither `labels.human` nor a `labels.notReady` label, and its branch is of the repository and names an issue (`pullRequest.issueBranch`); its body declares it closes no other issue;
-2. every check run of its head completed with `success`, `neutral` or `skipped`, and each name of `checks` is among them as `success`;
-3. its issue is an open, unassigned issue with exactly one class, a class of `classes`, neither `labels.human` nor a `labels.notReady` label, no trusted stop mark among its comments, and no wait for a dependency;
+1. it is not a draft, carries `label` when there is one, carries neither `labels.human` nor a `labels.notReady` label, and its branch is of the repository and names an issue (`pullRequest.issueBranch`); its body declares it closes no other issue;
+2. every check run of its head completed with `success`, `neutral` or `skipped`, and each name of `checks` is among them as `success`; with `workflow`, the same of the jobs of the run it picks;
+3. its issue is an open issue, unassigned or assigned only to logins of `claimedBy`, with exactly one class, a class of `classes`, neither `labels.human` nor a `labels.notReady` label, no trusted stop mark among its comments, and no wait for a dependency;
 4. the plan has a trusted `Gates:` line, and every such line of the plan and its amendments names no gate, as [Holds](#holds) reads them;
 5. its body matches the mark of its class, if the class has one;
 6. `hooks.mergeVeto`, if given, answers null. A reason leaves it to a person with no row, and the next tick reads it again. A veto that throws is logged and counts as a veto.
 
-The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge` as a `MergeCandidate` (`pull`, `thread`, `checks`, `issueClass`), and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is alerted and logged as a `skip` with ref `pr#<pull>`: `auto-merged`, or `merge failed` with the reason. A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
+The first that passes is claimed as `merge:<pull>:<head sha>` and handed to `hooks.merge` as a `MergeCandidate` (`pull`, `thread`, `checks`, `issueClass`), and the pass ends: one merge per tick, since a merge puts every other pull request behind its base. What `hooks.merge` answers is logged as a `skip` with ref `pr#<pull>`: `auto-merged` and `merge failed` (with the reason) are alerted, `merge waiting` and `merge deferred` are not (see `then` below). A hook that throws is a `merge failed`. The row carries no `issue`, so it ends no wait for a dependency. What follows a merge (closing its issue, `closeDeclared`, your `onPullRequest`) comes from GitHub's own delivery, as for a merge by a person.
 
-Each head is tried once. A refusal, a 5xx included, is alerted and not tried again on that head; a push makes a new head. A base that asks for an up-to-date branch fails the merge of a pull request left behind by an earlier one: `hooks.merge` updates the branch itself, or a person does.
+Each head is tried once. A refusal is alerted and not tried again on that head; a push makes a new head. A refusal can say what follows with `then`:
+
+- `{ok: false, reason, then: 'wait'}`: the hook took a step short of a merge that is no failure, such as updating a branch behind its base, whose new head is a new attempt. It is logged `merge waiting` with the reason, not alerted, and the head is spent.
+- `{ok: false, reason, then: 'retry'}`: a failure on the way, such as no answer or a 5xx. It is logged `merge deferred`, not alerted, and the same head is handed to the hook again on the next tick, claimed again through `EventStore.reclaim`. A store of your own without `reclaim` alerts it and logs it `merge failed`, as without `then`. There is no cap: a head that keeps answering `retry` is tried on every tick, one row each, and holds the pull requests behind it, so a hook that judges the failure lasting answers without `then`.
+
+`then` on an `ok: true` answer is ignored. A base that asks for an up-to-date branch fails the merge of a pull request left behind by an earlier one: `hooks.merge` updates the branch itself and answers `then: 'wait'`, or a person does.
+
+```ts
+async merge(candidate, ctx) {
+  const api = (path: string, init: RequestInit = {}) => ctx.deps.fetch(`https://api.github.com/repos/owner/repo${path}`, {
+    ...init,
+    headers: {Authorization: `Bearer ${String(ctx.env.MERGE_TOKEN)}`, Accept: 'application/vnd.github+json', 'User-Agent': 'my-worker'}
+  });
+  const {number, headSha} = candidate.pull;
+  const compared = await api(`/compare/main...${headSha}`);
+  if(!compared.ok) return {ok: false, reason: `compare ${compared.status}`, then: compared.status >= 500 ? 'retry' : undefined};
+  const {behind_by: behind} = await compared.json() as {behind_by: number;};
+  const response = behind > 0
+    ? await api(`/pulls/${number}/update-branch`, {method: 'PUT', body: JSON.stringify({expected_head_sha: headSha})})
+    : await api(`/pulls/${number}/merge`, {method: 'PUT', body: JSON.stringify({sha: headSha, merge_method: 'merge'})});
+  if(response.status >= 500) return {ok: false, reason: `${response.status}`, then: 'retry'};
+  if(!response.ok) return {ok: false, reason: `${response.status} ${(await response.text()).slice(0, 200)}`};
+  return behind > 0 ? {ok: false, reason: `branch updated, ${behind} behind`, then: 'wait'} : {ok: true};
+}
+```
 
 Its limits:
 
-- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `MERGE_CANDIDATES` of them. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick: when they fill it and pull requests after them stay unread, tried or not, a person is alerted once a day to close them or push to them.
+- Old pull requests that stay ineligible, or that a veto stops, take the reads of every tick, and keep a newer one waiting while there are `candidates` of them; `label` keeps those of other work out. Heads already tried cost a query of the log each, `MERGE_LOOKUPS` (20) at most a tick: when they fill it and pull requests after them stay unread, tried or not, a person is alerted once a day to close them or push to them.
 - A stop mark leaves the issue's pull requests to a person for good, a later run's included.
-- Only check runs are read. A project whose CI reports only commit statuses merges nothing: its checks read as `missing`. A commit status the base requires is enforced by GitHub's branch protection when `hooks.merge` merges, not by the core.
+- Only check runs, or with `workflow` one workflow's jobs, are read. A project whose CI reports only commit statuses merges nothing: its checks read as `missing`. A commit status, or a check of another workflow or app, that the base requires is enforced by GitHub's branch protection when `hooks.merge` merges, not by the core.
+- With `workflow`, the runs of a head are read one page of a hundred: past that, the run may be unread, and the checks read `missing` or `pending`, never `success`. A green run of another event of the same workflow on the same head counts. A reads client of your own (`deps.pulls`) without `workflowRuns` and `workflowJobs` reads them as `missing`, and logs it.
+- With `workflow`, a run is green only once completed. A run that never completes (a job waiting on an environment's approval, a run queued for good) reads as `pending` on every tick, unalerted, and takes one of the `candidates` reads while it stays open: a workflow the merge reads keeps its gated jobs elsewhere, or `label` leaves its pull requests out.
 - A required check counts by its name, whatever app created it, and the mark of a class is matched against the body the run wrote. A project that wants a check bound to its app, or a mark a person or a reviewer wrote, says so in `hooks.mergeVeto`.
-- A token without checks read is refused, and alerted once a day as any refused token.
+- A token without checks read (with `workflow`, actions read) is refused, and alerted once a day as any refused token.
+- A head claimed again for a retry is pending until the hook answers; a Worker that dies in between leaves it to `expireStalePending`, and that head is not tried again, as any claim.
 
 ## Dropping your own retry pass
 
@@ -406,6 +437,8 @@ One D1 table, `events` (`migrations/0001_events.sql`), holds one row per fire, s
 | `OUTCOME_MERGED` | `merged` |
 | `OUTCOME_AUTO_MERGED` | `auto-merged` |
 | `OUTCOME_MERGE_FAILED` | `merge failed` |
+| `OUTCOME_MERGE_WAITING` | `merge waiting` |
+| `OUTCOME_MERGE_DEFERRED` | `merge deferred` |
 | `OUTCOME_UNBLOCKED` | `unblocked` |
 | `OUTCOME_UNBLOCK_FAILED` | `unblock failed` |
 | `OUTCOME_WITHDRAWN` | `withdrawn` |
@@ -451,6 +484,21 @@ It writes no comment about the state of a run beyond its holds and, with `sessio
 ## Releases
 
 Install a release by its tag. No release adds a migration unless its notes name one.
+
+### 0.7.0
+
+No new migration.
+
+- `merge.claimedBy`: the logins whose assignment is a run's claim; an issue assigned only to them can be merged.
+- `merge.workflow`: the checks read as the jobs of one workflow's run on the head, through the Actions API, a run cancelled by concurrency or skipped by another event passed over. The token needs actions read for it.
+- `merge.label`: a label the pull request must carry, checked before any read.
+- `merge.candidates`: how many pull requests one tick reads, up to `MERGE_LOOKUPS`.
+- `hooks.merge` may answer `then: 'wait'` (`merge waiting`, unalerted, the head spent) or `then: 'retry'` (`merge deferred`, unalerted, the head tried again on the next tick), with `OUTCOME_MERGE_WAITING` and `OUTCOME_MERGE_DEFERRED`.
+- `EventStore.reclaim`, optional, claims a `merge deferred` head again.
+- `GithubPulls.workflowRuns` and `workflowJobs`, two reads; `PullsClient` takes them as optional.
+- `hooks.passes` may name `'advanceChain'` and `'mergeReady'` to place them among your own passes (`MovablePass`).
+
+What a 0.6.1 consumer changes: nothing; every new key and answer is optional, and without them the core does what 0.6.1 did. A store of its own adds `reclaim` to retry a head; without it a `retry` is alerted as a failure. Code that reads the elements of `hooks.passes` back narrows them, since they may now be names.
 
 ### 0.6.1
 

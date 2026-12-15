@@ -1,16 +1,20 @@
 import {type DispatcherConfig, isStopMark, isTrusted} from './config';
-import type {CheckRuns, GithubPullRequest} from './github/api';
+import type {CheckRuns, GithubPullRequest, WorkflowRun} from './github/api';
 import {branchIssue, classesOf, closesIssues} from './github/webhook';
 import {type IssueThread, namedGates} from './holds';
 
 /**
  * The rule of the merge of a ready pull request, pure: the pass of `src/dispatcher.ts` reads the
- * pull request, the issue its branch delivers and the check runs of its head, and this decides. A
- * fixed rule, so the identity that wrote the change (the run) is not the one that judges it; the
- * merge itself is the consumer's `hooks.merge`, since the core holds no call that merges.
+ * pull request, the issue its branch delivers and the check runs of its head (or the jobs of its
+ * workflow run), and this decides. A fixed rule, so the identity that wrote the change (the run) is
+ * not the one that judges it; the merge itself is the consumer's `hooks.merge`, since the core holds
+ * no call that merges.
  */
 
-/** How many pull requests one tick reads whole at most, oldest first: three subrequests each. */
+/**
+ * How many pull requests one tick reads whole at most, oldest first, unless `merge.candidates` says
+ * otherwise: three subrequests each, four with `merge.workflow`.
+ */
 export const MERGE_CANDIDATES = 5;
 
 /**
@@ -34,8 +38,14 @@ export interface MergeCandidate extends MergeReading {
   issueClass: string;
 }
 
-/** What `hooks.merge` answers: merged, or why not. */
-export type MergeResult = {ok: true;} | {ok: false; reason: string;};
+/**
+ * What `hooks.merge` answers: merged, or why not. A refusal is alerted and spends its head, unless
+ * `then` says otherwise: `wait` for a step short of a merge that is no failure (a branch updated
+ * behind its base, whose new head is a new attempt), logged and not alerted, the head spent; `retry`
+ * for a failure on the way (no answer, a 5xx), logged and not alerted, the head tried again on the
+ * next tick.
+ */
+export type MergeResult = {ok: true;} | {ok: false; reason: string; then?: 'wait' | 'retry';};
 
 /** What the pull request alone answers: the issue its branch delivers, or why it is not a candidate. */
 export type PullVerdict = {eligible: true; issue: number;} | {eligible: false; reason: string;};
@@ -65,9 +75,43 @@ export function checksState(read: CheckRuns, required: readonly string[]): Check
   return 'success';
 }
 
+/** The conclusions of a run of a workflow that another run of it on the same head supersedes. */
+const SUPERSEDED = ['cancelled', 'skipped'];
+
 /**
- * What the pull request alone answers, before any read: not a draft, into `merge.base`, from a
- * branch of the repository that names an issue (`pullRequest.issueBranch`).
+ * The run of a workflow whose jobs stand for a head: among its runs of that name, whatever their
+ * event, the latest by creation and then by id, passing over a completed run concluded `cancelled`
+ * (a concurrency group) or `skipped` (an event whose jobs did not apply) while another run remains.
+ * @param runs - The workflow runs of the head
+ * @param workflow - The workflow's name
+ * @returns The run, or undefined when the workflow never ran there
+ */
+export function workflowRun(runs: readonly WorkflowRun[], workflow: string): WorkflowRun | undefined {
+  const named = runs.filter(each => each.name === workflow);
+  const standing = named.filter(each => !(each.status === 'completed' && SUPERSEDED.includes(each.conclusion)));
+  const latest = (a: WorkflowRun, b: WorkflowRun) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id;
+  return [...standing.length > 0 ? standing : named].sort(latest)[0];
+}
+
+/**
+ * The state of a head read through a workflow run: `missing` with no run, else `checksState` over
+ * the run's jobs, each a check run of its name; but while the run goes on, what is not a failure is
+ * `pending`, since a job that waits on another may be listed late: a run is green only once completed.
+ * @param run - The run `workflowRun` picked, if any
+ * @param jobs - Its jobs and their total
+ * @param required - The jobs that must be among them, successful
+ * @returns The state
+ */
+export function workflowState(run: WorkflowRun | undefined, jobs: CheckRuns, required: readonly string[]): ChecksState {
+  if(!run) return 'missing';
+  const state = checksState(jobs, required);
+  return state !== 'failure' && run.status !== 'completed' ? 'pending' : state;
+}
+
+/**
+ * What the pull request alone answers, before any read: not a draft, into `merge.base`, carrying
+ * `merge.label` when there is one, from a branch of the repository that names an issue
+ * (`pullRequest.issueBranch`).
  * @param pull - The pull request as the listing read it
  * @param config - The merge and the shape of an issue's branch
  * @returns The issue, or why not
@@ -77,6 +121,7 @@ export function pullVerdict(pull: GithubPullRequest, config: DispatcherConfig): 
   if(!merge) return refuse('no merge configured');
   if(pull.draft) return refuse('draft');
   if(pull.base !== merge.base) return refuse(`base ${pull.base}`);
+  if(merge.label !== undefined && !pull.labels.includes(merge.label)) return refuse(`pr lacks ${merge.label}`);
   if(!pull.sameRepository) return refuse('branch of a fork');
   const held = heldBy(pull.labels, config);
   if(held !== undefined) return refuse(`pr carries ${held}`);
@@ -88,7 +133,7 @@ export function pullVerdict(pull: GithubPullRequest, config: DispatcherConfig): 
 
 /**
  * Decides whether a pull request is the core's to have merged: `pullVerdict`, then its issue open,
- * unassigned and an issue (not a pull request), of exactly one class among `merge.classes`, without
+ * unassigned (or assigned only to logins of `merge.claimedBy`) and an issue (not a pull request), of exactly one class among `merge.classes`, without
  * `labels.human`, whose trusted plan names no gate; its body carrying the mark of its class, if the
  * class has one; and its checks green. Each refusal names its reason.
  * @param candidate - The pull request, the thread of its issue and its checks
@@ -103,7 +148,7 @@ export function mergeVerdict(candidate: MergeReading, config: DispatcherConfig):
   const name = `issue #${issue.number}`;
   if(issue.pull) return refuse(`${name} is a pull request`);
   if(!issue.open) return refuse(`${name} closed`);
-  if(issue.assigned) return refuse(`${name} assigned`);
+  if(issue.assigned && !claimedOnly(issue.assignees, config)) return refuse(`${name} assigned`);
   const classes = classesOf(issue.labels, config.labels.classes);
   if(classes.length !== 1) return refuse(`${name} has not one class`);
   const [issueClass] = classes;
@@ -130,6 +175,18 @@ export function mergeVerdict(candidate: MergeReading, config: DispatcherConfig):
  */
 function heldBy(labels: readonly string[], config: DispatcherConfig): string | undefined {
   return labels.find(each => each === config.labels.human || config.labels.notReady.includes(each));
+}
+
+/**
+ * Whether every assignee of an issue is a login of `merge.claimedBy`, compared without case, as
+ * GitHub compares logins: the claim of a run, which leaves the issue the core's to merge.
+ * @param assignees - The logins the issue is assigned to
+ * @param config - The merge
+ * @returns Whether they are all claimants; false without `claimedBy`
+ */
+function claimedOnly(assignees: readonly string[], config: DispatcherConfig): boolean {
+  const claimants = config.merge?.claimedBy?.map(login => login.toLowerCase());
+  return claimants !== undefined && assignees.length > 0 && assignees.every(login => claimants.includes(login.toLowerCase()));
 }
 
 /**

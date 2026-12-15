@@ -1,16 +1,17 @@
 import {describe, expect, it} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
-import type {CheckRun, GithubComment} from './github/api';
+import type {CheckRun, GithubComment, WorkflowRun} from './github/api';
 import type {IssueThread} from './holds';
-import {checksState, type MergeReading, mergeVerdict, pullVerdict} from './merge';
+import {checksState, type MergeReading, mergeVerdict, pullVerdict, workflowRun, workflowState} from './merge';
 import {githubIssue, githubPullRequest} from './testing';
 
+const MERGE_INPUT: NonNullable<DispatcherConfigInput['merge']> = {base: 'main', classes: {S: true, M: /^Verdict: satisfied$/m}, checks: ['test']};
 const INPUT: DispatcherConfigInput = {
   repository: {owner: 'owner', name: 'repo'},
   labels: {run: 'autonomy-run', notReady: ['not-ready']},
   routines: {executor: {S: 'run-s', M: 'run-m'}},
   targets: () => null,
-  merge: {base: 'main', classes: {S: true, M: /^Verdict: satisfied$/m}, checks: ['test']}
+  merge: MERGE_INPUT
 };
 
 function configOf(input: Partial<DispatcherConfigInput> = {}): DispatcherConfig {
@@ -118,5 +119,84 @@ describe('mergeVerdict', () => {
 
   it('refuses a thread of another issue than the branch names', () => {
     expect(mergeVerdict(candidate({thread: thread({number: 8})}), CONFIG)).toEqual({eligible: false, reason: 'thread of #8, branch of #7'});
+  });
+});
+
+describe('merge.label', () => {
+  const LABELLED = configOf({merge: {...MERGE_INPUT, label: 'agent'}});
+
+  it('refuses a pull request without the label, before any read', () => {
+    expect(pullVerdict(candidate().pull, LABELLED)).toEqual({eligible: false, reason: 'pr lacks agent'});
+  });
+
+  it('accepts one that carries it', () => {
+    expect(pullVerdict({...candidate().pull, labels: ['agent']}, LABELLED)).toEqual({eligible: true, issue: 7});
+  });
+
+  it('asks for no label without the key', () => {
+    expect(pullVerdict({...candidate().pull, labels: []}, CONFIG).eligible).toBe(true);
+  });
+});
+
+describe('merge.claimedBy', () => {
+  const CLAIMED = configOf({merge: {...MERGE_INPUT, claimedBy: ['alice', 'bob']}});
+
+  it('accepts an issue assigned only to logins that claim a run, in any case', () => {
+    expect(mergeVerdict(candidate({thread: thread({assigned: true, assignees: ['Alice', 'bob']})}), CLAIMED)).toEqual({eligible: true, issueClass: 'S'});
+  });
+
+  it('refuses one assigned to a login outside them', () => {
+    expect(mergeVerdict(candidate({thread: thread({assigned: true, assignees: ['alice', 'outsider']})}), CLAIMED)).toEqual({eligible: false, reason: 'issue #7 assigned'});
+  });
+
+  it('refuses any assigned issue without the key', () => {
+    expect(mergeVerdict(candidate({thread: thread({assigned: true, assignees: ['alice']})}), CONFIG)).toEqual({eligible: false, reason: 'issue #7 assigned'});
+  });
+});
+
+/** A run of a workflow on the head, completed and green unless told otherwise. */
+function workflow(id: number, fields: Partial<WorkflowRun> = {}): WorkflowRun {
+  return {id, name: 'Check', event: 'pull_request', status: 'completed', conclusion: 'success', createdAt: `2026-12-01T10:0${id}:00Z`, ...fields};
+}
+
+describe('workflowRun', () => {
+  it('picks the latest run of the name', () => {
+    expect(workflowRun([workflow(1), workflow(3), workflow(2)], 'Check')?.id).toBe(3);
+  });
+
+  it('breaks a tie of moments by id', () => {
+    expect(workflowRun([workflow(4, {createdAt: 'x'}), workflow(5, {createdAt: 'x'})], 'Check')?.id).toBe(5);
+  });
+
+  it('passes over a later run cancelled or skipped while another remains', () => {
+    expect(workflowRun([workflow(1), workflow(2, {conclusion: 'cancelled'}), workflow(3, {conclusion: 'skipped', event: 'push'})], 'Check')?.id).toBe(1);
+  });
+
+  it('keeps a cancelled run when it is the only one', () => {
+    expect(workflowRun([workflow(2, {conclusion: 'cancelled'})], 'Check')?.id).toBe(2);
+  });
+
+  it('keeps a run in progress, which has no conclusion yet', () => {
+    expect(workflowRun([workflow(1), workflow(2, {status: 'in_progress', conclusion: ''})], 'Check')?.id).toBe(2);
+  });
+
+  it('ignores the runs of other names, and answers undefined with none', () => {
+    expect(workflowRun([workflow(1, {name: 'Deploy'})], 'Check')).toBeUndefined();
+  });
+});
+
+describe('workflowState', () => {
+  it.each<[string, WorkflowRun | undefined, CheckRun[], number | undefined, string]>([
+    ['no run', undefined, [], undefined, 'missing'],
+    ['every required job green, another skipped', workflow(1), [run('test'), run('e2e', 'skipped')], undefined, 'success'],
+    ['a required job skipped', workflow(1), [run('test', 'skipped')], undefined, 'failure'],
+    ['a job that failed', workflow(1), [run('test'), run('e2e', 'failure')], undefined, 'failure'],
+    ['a job still running', workflow(1, {status: 'in_progress', conclusion: ''}), [run('test'), run('e2e', '', 'in_progress')], undefined, 'pending'],
+    ['a required job not listed while the run goes on', workflow(1, {status: 'in_progress', conclusion: ''}), [run('lint')], undefined, 'pending'],
+    ['a required job not listed once the run completed', workflow(1), [run('lint')], undefined, 'missing'],
+    ['every listed job green while the run goes on, a later job not listed yet', workflow(1, {status: 'in_progress', conclusion: ''}), [run('test')], undefined, 'pending'],
+    ['more jobs than one page read', workflow(1), [run('test')], 101, 'failure']
+  ])('answers %s', (_name, picked, jobs, total, expected) => {
+    expect(workflowState(picked, {total: total ?? jobs.length, runs: jobs}, ['test'])).toBe(expected);
   });
 });

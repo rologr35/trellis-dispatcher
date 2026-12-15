@@ -3,7 +3,7 @@ import {env} from 'cloudflare:workers';
 import {beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import {byEventOrder, CLOSE_DELIVERY_PREFIX, D1EventStore, eventOrderOf, type DispatchEvent, type EventRow, type EventStore, HOLD_GATE, HOLD_WAITING, laterThanSql, OUTCOME_CLOSE_FAILED, OUTCOME_DEFERRED, OUTCOME_EXPIRED, OUTCOME_FIRED, OUTCOME_PENDING, OUTCOME_REJECTED, OUTCOME_RELEASE_FAILED, OUTCOME_RELEASING, OUTCOME_RETRIED, releaseRef, RETRY_DELIVERY_PREFIX} from './events';
 import {MemoryEventStore} from './testing';
-import {MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
+import {HOUR_MS, MIN_PENDING_AGE_MINUTES, MINUTE_MS} from './time';
 
 /** A store under test, with the rows it holds as the table would. */
 interface Harness {
@@ -473,6 +473,33 @@ describe.each(STORES)('%s', (_name, open) => {
       const moved = Date.parse(at) - MINUTE_MS;
       expect(await count(['run-s'], new Date(moved - 1))).toBe(1);
       expect(await count(['run-s'], new Date(moved))).toBe(0);
+    });
+  });
+
+  describe('reclaim', () => {
+    it('claims again, once, a delivery whose row carries the outcome, as a new pending claim', async () => {
+      const reclaim = store.reclaim?.bind(store);
+      if(!reclaim) throw new Error('the store has no reclaim');
+      await store.claim('m-1');
+      await store.complete('m-1', {kind: 'skip', ref: 'pr#20', outcome: 'merge deferred', detail: '#7: 502'});
+      await backdate(HOUR_MS);
+      const before = Date.now();
+      expect(await reclaim('m-1', 'merge deferred')).toBe(true);
+      expect(await reclaim('m-1', 'merge deferred')).toBe(false);
+      const [row] = await rows();
+      expect(row).toMatchObject({delivery_id: 'm-1', outcome: OUTCOME_PENDING});
+      expect(Date.parse(row.created_at)).toBeGreaterThanOrEqual(before - MINUTE_MS);
+      expect(await store.expireStalePending(new Date(Date.now() + HOUR_MS))).toBe(0);
+    });
+
+    it('refuses a row of another outcome, and a delivery never claimed', async () => {
+      const reclaim = store.reclaim?.bind(store);
+      if(!reclaim) throw new Error('the store has no reclaim');
+      await store.claim('m-1');
+      await store.complete('m-1', {kind: 'skip', ref: 'pr#20', outcome: 'merge failed'});
+      expect(await reclaim('m-1', 'merge deferred')).toBe(false);
+      expect(await reclaim('m-2', 'merge deferred')).toBe(false);
+      expect(await rows()).toMatchObject([{delivery_id: 'm-1', outcome: 'merge failed'}]);
     });
   });
 
