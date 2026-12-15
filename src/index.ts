@@ -15,6 +15,7 @@ export * from './github/api';
 export * from './dependencies';
 export * from './events';
 export * from './notifier';
+export * from './telegram';
 export * from './messages';
 export * from './holds';
 export * from './merge';
