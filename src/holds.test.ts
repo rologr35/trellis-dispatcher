@@ -245,6 +245,12 @@ describe('holdRun', () => {
     expect(ctx.notifier.sent).toEqual([]);
   });
 
+  it('keeps the run label when told to, and puts the labels given', async () => {
+    const ctx = contextOf();
+    expect(await holdRun(thread(PLAN), ctx, 'quota: 3 fires in 5 h', ['queued'], undefined, {keepRun: true})).toEqual({outcome: 'quota: 3 fires in 5 h'});
+    expect(ctx.github.calls).toEqual([{method: 'addLabel', args: [7, 'queued']}]);
+  });
+
   it('records a removal that failed first in its detail, alerted', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const ctx = contextOf({failing: {removeLabel: 500}});

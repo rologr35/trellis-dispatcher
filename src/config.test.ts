@@ -254,6 +254,12 @@ describe('chain', () => {
     expect(valid({...REQUIRED, chain: {label: 'queued', maxInFlight: 3}}).chain).toEqual({label: 'queued', maxInFlight: 3});
   });
 
+  it('leaves startBy absent without it, and keeps label or fire', () => {
+    expect(valid({...REQUIRED, chain: {label: 'queued'}}).chain).not.toHaveProperty('startBy');
+    expect(valid({...REQUIRED, chain: {label: 'queued', startBy: 'label'}}).chain).toEqual({label: 'queued', maxInFlight: 1, startBy: 'label'});
+    expect(valid({...REQUIRED, chain: {label: 'queued', startBy: 'fire'}}).chain).toEqual({label: 'queued', maxInFlight: 1, startBy: 'fire'});
+  });
+
   it.each<[string, unknown]>([
     ['chain', 'queued'],
     ['chain.label', {}],
@@ -264,6 +270,9 @@ describe('chain', () => {
     ['chain.label', {label: 'M'}],
     ['chain.maxInFlight', {label: 'queued', maxInFlight: 0}],
     ['chain.maxInFlight', {label: 'queued', maxInFlight: 1.5}],
+    ['chain.startBy', {label: 'queued', startBy: 'search'}],
+    ['chain.startBy', {label: 'queued', startBy: ''}],
+    ['chain.startBy', {label: 'queued', startBy: true}],
     ['chain.order', {label: 'queued', order: 'age'}]
   ])('refuses %s', (key, chain) => {
     expect(readConfig({...REQUIRED, chain})).toEqual({invalid: [key]});

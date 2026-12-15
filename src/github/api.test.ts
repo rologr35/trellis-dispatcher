@@ -101,6 +101,12 @@ describe('the GitHub client of the dispatcher', () => {
     expect(lastCall()).toMatchObject({method: 'DELETE', url: 'https://api.github.com/repos/owner/repo/issues/12/labels/not%20ready'});
   });
 
+  it('takes assignees off an issue, the logins in the body, with the token', async () => {
+    await api.removeAssignees(12, ['alice', 'bob']);
+    expect(lastCall()).toMatchObject({method: 'DELETE', url: 'https://api.github.com/repos/owner/repo/issues/12/assignees', body: {assignees: ['alice', 'bob']}});
+    expect(lastCall().headers.get('Authorization')).toBe(`Bearer ${TOKEN}`);
+  });
+
   it('comments on an issue, the same way for a pull request number', async () => {
     await api.comment(12, 'Claude session: https://claude.ai/code/abc');
     expect(lastCall()).toMatchObject({method: 'POST', url: 'https://api.github.com/repos/owner/repo/issues/12/comments', body: {body: 'Claude session: https://claude.ai/code/abc'}});
@@ -241,9 +247,10 @@ describe('the GitHub client of the dispatcher', () => {
     await api.comment(1, 'x');
     await api.addLabel(1, 'x');
     await api.removeLabel(1, 'x');
+    await api.removeAssignees(1, ['x']);
     await api.search('x', 2);
     const methods = Object.getOwnPropertyNames(GithubApi.prototype).filter(name => name !== 'constructor');
-    expect(methods.sort()).toEqual(['addLabel', 'close', 'comment', 'comments', 'issue', 'removeLabel', 'search']);
+    expect(methods.sort()).toEqual(['addLabel', 'close', 'comment', 'comments', 'issue', 'removeAssignees', 'removeLabel', 'search']);
     for(const [input] of fetchMock.mock.calls) {
       expect(urlOf(input)).not.toMatch(/\/merge|\/graphql|update-branch|\/variables/);
     }

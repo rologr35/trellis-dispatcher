@@ -50,5 +50,6 @@ export const es: Words = {
   mergeByHand: 'La mezcla una persona, o un push la intenta de nuevo',
   quotaHold: (run, fires, hours) => `El dispatcher no lanza ${run}: se agotó la cuota de ${fires} arranques en ${hours} h. Vuelve a poner ${run} cuando la ventana se libere.`,
   quotaUnreadable: run => `Hay cuota configurada, pero el registro no sabe contar arranques (su store no tiene countFires): no se lanza ${run} y la cadena no avanza`,
-  chainFailed: (run, failure) => `la cadena no pudo poner ${run} (${failure}); sigue en la cola y se reintenta al terminar una corrida o en el próximo tick`
+  chainFailed: (run, failure) => `la cadena no pudo poner ${run} (${failure}); sigue en la cola y se reintenta al terminar una corrida o en el próximo tick`,
+  chainStartFailed: failure => `la cadena no pudo arrancarlo (${failure}); queda como estaba y se reintenta al terminar una corrida o en el próximo tick`
 };

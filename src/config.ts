@@ -129,6 +129,12 @@ export interface ChainConfig {
   label: string;
   /** How many executor fires may be open when the chain starts one; whole and positive. */
   maxInFlight: number;
+  /**
+   * How the chain starts a queued issue. `label` (or absent): it puts the run label on, and the
+   * label's own delivery fires it. `fire`: the queued issue already carries the run label, and the
+   * chain fires it through the run label's path, with no label put.
+   */
+  startBy?: 'label' | 'fire';
 }
 
 /** What a consumer passes: the required keys, and any default it changes. */
@@ -172,7 +178,7 @@ export interface DispatcherConfigInput {
   };
   quota?: QuotaConfig;
   /** `maxInFlight` is 1 by default. */
-  chain?: {label: string; maxInFlight?: number;};
+  chain?: {label: string; maxInFlight?: number; startBy?: 'label' | 'fire';};
   timings?: Partial<DispatcherConfig['timings']>;
 }
 
@@ -240,7 +246,7 @@ const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
   'pullRequest.closeOn': ['opened', 'label'],
   merge: ['base', 'classes', 'checks', 'claimedBy', 'workflow', 'label', 'candidates'],
   quota: ['fires', 'windowHours'],
-  chain: ['label', 'maxInFlight'],
+  chain: ['label', 'maxInFlight', 'startBy'],
   timings: Object.keys(DEFAULTS.timings)
 };
 
@@ -551,8 +557,10 @@ function chainOf(value: unknown, labels: Record<string, unknown>, invalid: strin
   ];
   if(!nonEmpty(value.label) || taken.includes(value.label)) invalid.push('chain.label');
   if(value.maxInFlight !== undefined && !wholePositive(value.maxInFlight)) invalid.push('chain.maxInFlight');
+  if(value.startBy !== undefined && value.startBy !== 'label' && value.startBy !== 'fire') invalid.push('chain.startBy');
   if(invalid.length > before) return undefined;
-  return {label: value.label as string, maxInFlight: (value.maxInFlight as number | undefined) ?? DEFAULTS.chain.maxInFlight};
+  const startBy = value.startBy === undefined ? {} : {startBy: value.startBy as 'label' | 'fire'};
+  return {label: value.label as string, maxInFlight: (value.maxInFlight as number | undefined) ?? DEFAULTS.chain.maxInFlight, ...startBy};
 }
 
 function positive(value: unknown): value is number {
