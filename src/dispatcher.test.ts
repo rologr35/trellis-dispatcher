@@ -2713,7 +2713,7 @@ describe('the chain', () => {
       expect(fired(h)).toEqual([]);
       expect(h.store.rows.find(row => row.outcome === OUTCOME_CHAIN_FAILED)).toMatchObject({kind: 'skip', issue: null, ref: chainRef(9), detail: 'removeAssignees 500 removeAssignees failed'});
       expect(h.notifier.sent).toContain(messages(h.config).chainStartFailed({issue: 9}, 'removeAssignees 500 removeAssignees failed'));
-      expect((await h.github.issue(9)).data?.labels.slice().sort()).toEqual(['M', 'autonomy-run', 'queued']);
+      expect((await h.github.issue(9)).data?.labels).toEqual(['autonomy-run', 'M']);
     });
 
     it('with label, starts no entry whose issue a release would leave unassigned', async () => {
