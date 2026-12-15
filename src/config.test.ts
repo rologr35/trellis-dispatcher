@@ -169,6 +169,42 @@ describe('readConfig', () => {
   });
 });
 
+describe('merge', () => {
+  const MERGE = {base: 'main', classes: {S: true, M: '^Verdict: satisfied$'}, checks: ['test']};
+
+  it('is absent without the key', () => {
+    expect(valid(REQUIRED).merge).toBeUndefined();
+  });
+
+  it('reads the base, each class with its mark or none, and the checks', () => {
+    const {merge} = valid({...REQUIRED, merge: MERGE});
+    expect(merge).toEqual({base: 'main', classes: {S: null, M: /^Verdict: satisfied$/}, checks: ['test']});
+  });
+
+  it('keeps a mark given as a RegExp with its flags', () => {
+    expect(valid({...REQUIRED, merge: {...MERGE, classes: {M: /^verdict: satisfied$/im}}}).merge?.classes.M).toEqual(/^verdict: satisfied$/im);
+  });
+
+  it.each<[string, unknown]>([
+    ['merge', 'yes'],
+    ['merge.base', {...MERGE, base: ' '}],
+    ['merge.base', {classes: MERGE.classes, checks: MERGE.checks}],
+    ['merge.classes', {...MERGE, classes: {}}],
+    ['merge.classes', {...MERGE, classes: ['S']}],
+    ['merge.classes.X', {...MERGE, classes: {X: true}}],
+    ['merge.classes.L', {...MERGE, classes: {L: true}}],
+    ['merge.classes.M', {...MERGE, classes: {M: /^Verdict/g}}],
+    ['merge.classes.M', {...MERGE, classes: {M: '(bad'}}],
+    ['merge.classes.S', {...MERGE, classes: {S: false}}],
+    ['merge.checks', {...MERGE, checks: []}],
+    ['merge.checks', {base: 'main', classes: MERGE.classes}],
+    ['merge.checks', {...MERGE, checks: ['test', '']}],
+    ['merge.label', {...MERGE, label: 'agent'}]
+  ])('refuses %s', (key, merge) => {
+    expect(readConfig({...REQUIRED, merge})).toEqual({invalid: [key]});
+  });
+});
+
 describe('trellisPreset', () => {
   it('maps the three keys of trellis.config', () => {
     const preset = trellisPreset({'autonomy.runLabel': 'autonomy-run', 'git.issueBranch': '^[0-9]+-[a-z]+$', 'project.locale': 'es'});

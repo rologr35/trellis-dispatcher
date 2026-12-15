@@ -71,6 +71,11 @@ export interface DispatcherConfig {
    * `readConfig` refuses timings where `(maxRetries + 1) × cronMinutes` outlasts `retryWindowHours`:
    * every retry, and one tick for its give-up alert, must fit in the window.
    */
+  /**
+   * The merge of a ready pull request, which the core decides and `hooks.merge` makes; absent, the
+   * core merges nothing and asks neither merge hook.
+   */
+  merge?: MergeConfig;
   timings: {
     unclosedAfterHours: number;
     cronMinutes: number;
@@ -82,6 +87,16 @@ export interface DispatcherConfig {
      */
     pendingAfterMinutes: number;
   };
+}
+
+/** Which pull requests the core may have merged: see `src/merge.ts`. */
+export interface MergeConfig {
+  /** The only base branch merged into. */
+  base: string;
+  /** Each class whose pull requests may be merged, with the mark the pull request body must match, or null for none. */
+  classes: Readonly<Record<string, RegExp | null>>;
+  /** The check runs that must be on the head and successful; never empty, so a check not yet created is never read as green. */
+  checks: readonly string[];
 }
 
 /** What a consumer passes: the required keys, and any default it changes. */
@@ -113,6 +128,8 @@ export interface DispatcherConfigInput {
   amendmentHeading?: RegExp | string;
   /** A pattern, or its source, read as `amendmentHeading` is. */
   noGates?: RegExp | string;
+  /** Each class maps to `true` or to its mark, a pattern or its source read as `amendmentHeading` is. */
+  merge?: {base: string; classes: Readonly<Record<string, true | RegExp | string>>; checks: readonly string[];};
   timings?: Partial<DispatcherConfig['timings']>;
 }
 
@@ -170,13 +187,14 @@ const LOCALES: readonly string[] = ['en', 'es'];
 
 /** The keys an input may carry, per level: any other one is a typo, refused by name. */
 const KNOWN_KEYS: Readonly<Record<string, readonly string[]>> = {
-  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'amendmentHeading', 'noGates', 'timings'],
+  '': ['repository', 'locale', 'timeZone', 'start', 'labels', 'routines', 'targets', 'marks', 'trustedAssociations', 'pullRequest', 'sessionComment', 'amendmentHeading', 'noGates', 'merge', 'timings'],
   repository: ['owner', 'name'],
   labels: ['run', 'notReady', 'human', 'classes', 'humanOnlyClasses'],
   routines: ['executor'],
   marks: ['stop'],
   pullRequest: ['issueBranch', 'closeOn', 'closeDeclared'],
   'pullRequest.closeOn': ['opened', 'label'],
+  merge: ['base', 'classes', 'checks'],
   timings: Object.keys(DEFAULTS.timings)
 };
 
@@ -233,6 +251,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
   if(given.amendmentHeading !== undefined && amendmentHeading === null) invalid.push('amendmentHeading');
   const noGates = testPattern(given.noGates);
   if(given.noGates !== undefined && noGates === null) invalid.push('noGates');
+  const merge = given.merge === undefined ? undefined : mergeOf(given.merge, labels, invalid);
   const timings = isObject(given.timings) ? given.timings : {};
   for(const [key, value] of Object.entries(timings)) {
     if(!Object.hasOwn(DEFAULTS.timings, key)) continue;
@@ -275,6 +294,7 @@ export function readConfig(input: unknown): {config: DispatcherConfig;} | {inval
       sessionComment: valid.sessionComment ?? DEFAULTS.sessionComment,
       ...amendmentHeading === null ? {} : {amendmentHeading},
       ...noGates === null ? {} : {noGates},
+      ...merge === undefined ? {} : {merge},
       timings: {...DEFAULTS.timings, ...valid.timings}
     }
   };
@@ -391,6 +411,37 @@ function patternOf(value: unknown): RegExp | null {
 function testPattern(value: unknown): RegExp | null {
   const pattern = patternOf(value);
   return pattern === null || pattern.global || pattern.sticky ? null : pattern;
+}
+
+/**
+ * The merge of an input, its faults pushed by path. A class must be one of `labels.classes` and
+ * none of `labels.humanOnlyClasses`: a class only a person starts is not one the core finishes alone.
+ * @param value - What the input gave as `merge`
+ * @param labels - The input's labels, for its classes
+ * @param invalid - Where the faults go
+ * @returns The merge, or undefined when it has a fault
+ */
+function mergeOf(value: unknown, labels: Record<string, unknown>, invalid: string[]): MergeConfig | undefined {
+  if(!isObject(value)) {
+    invalid.push('merge');
+    return undefined;
+  }
+  const before = invalid.length;
+  if(!nonEmpty(value.base)) invalid.push('merge.base');
+  const known = labelList(labels.classes) ? labels.classes : DEFAULTS.labels.classes;
+  const humanOnly = labelList(labels.humanOnlyClasses) ? labels.humanOnlyClasses : DEFAULTS.labels.humanOnlyClasses;
+  const classes: Record<string, RegExp | null> = {};
+  if(!isObject(value.classes) || Object.keys(value.classes).length === 0) invalid.push('merge.classes');
+  else {
+    for(const [name, mark] of Object.entries(value.classes)) {
+      const pattern = mark === true ? null : testPattern(mark);
+      if(!known.includes(name) || humanOnly.includes(name) || (mark !== true && pattern === null)) invalid.push(`merge.classes.${name}`);
+      else classes[name] = pattern;
+    }
+  }
+  if(!labelList(value.checks) || value.checks.length === 0) invalid.push('merge.checks');
+  if(invalid.length > before) return undefined;
+  return {base: value.base as string, classes, checks: value.checks as readonly string[]};
 }
 
 function validTimeZone(value: unknown): boolean {

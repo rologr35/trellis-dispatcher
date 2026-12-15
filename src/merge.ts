@@ -1,0 +1,114 @@
+import type {DispatcherConfig} from './config';
+import type {CheckRuns, GithubPullRequest} from './github/api';
+import {branchIssue, classesOf} from './github/webhook';
+import {type IssueThread, namedGates} from './holds';
+
+/**
+ * The rule of the merge of a ready pull request, pure: the pass of `src/dispatcher.ts` reads the
+ * pull request, the issue its branch delivers and the check runs of its head, and this decides. A
+ * fixed rule, so the identity that wrote the change (the run) is not the one that judges it; the
+ * merge itself is the consumer's `hooks.merge`, since the core holds no call that merges.
+ */
+
+/** How many pull requests one tick reads whole at most, oldest first: three subrequests each. */
+export const MERGE_CANDIDATES = 5;
+
+/** The check runs of a head, as the merge reads them. */
+export type ChecksState = 'success' | 'failure' | 'pending' | 'missing';
+
+/** A pull request the merge decides on: the pull request, the thread of its issue, and its checks. */
+export interface MergeCandidate {
+  pull: GithubPullRequest;
+  thread: IssueThread;
+  checks: ChecksState;
+}
+
+/** What `hooks.merge` answers: merged, or why not. */
+export type MergeResult = {ok: true;} | {ok: false; reason: string;};
+
+/** What the pull request alone answers: the issue its branch delivers, or why it is not a candidate. */
+export type PullVerdict = {eligible: true; issue: number;} | {eligible: false; reason: string;};
+
+/** Whether the core may have a pull request merged, with the class of its issue, or the first reason it may not. */
+export type MergeVerdict = {eligible: true; issueClass: string;} | {eligible: false; reason: string;};
+
+/** The conclusions of a completed run that fail nothing; a required run must be a success. */
+const PASSING = ['success', 'neutral', 'skipped'];
+
+/**
+ * The state of the check runs of a head. `failure` when a completed run did not pass, a required run
+ * did not succeed, or GitHub counts more runs than the page read; else `pending` while a run is not
+ * completed; else `missing` with no run, or a required one not created yet; else `success`.
+ * @param read - The runs of the head and their total
+ * @param required - The names that must be among them, successful
+ * @returns The state
+ */
+export function checksState(read: CheckRuns, required: readonly string[]): ChecksState {
+  const {runs} = read;
+  if(read.total > runs.length) return 'failure';
+  const done = runs.filter(each => each.status === 'completed');
+  const failed = done.some(each => !PASSING.includes(each.conclusion)) || required.some(name => done.some(each => each.name === name && each.conclusion !== 'success'));
+  if(failed) return 'failure';
+  if(done.length < runs.length) return 'pending';
+  if(runs.length === 0 || required.some(name => !runs.some(each => each.name === name))) return 'missing';
+  return 'success';
+}
+
+/**
+ * What the pull request alone answers, before any read: not a draft, into `merge.base`, from a
+ * branch of the repository that names an issue (`pullRequest.issueBranch`).
+ * @param pull - The pull request as the listing read it
+ * @param config - The merge and the shape of an issue's branch
+ * @returns The issue, or why not
+ */
+export function pullVerdict(pull: GithubPullRequest, config: DispatcherConfig): PullVerdict {
+  const {merge} = config;
+  if(!merge) return refuse('no merge configured');
+  if(pull.draft) return refuse('draft');
+  if(pull.base !== merge.base) return refuse(`base ${pull.base}`);
+  if(!pull.sameRepository) return refuse('branch of a fork');
+  const issue = branchIssue(pull.branch, config.pullRequest.issueBranch);
+  return issue === null ? refuse('branch names no issue') : {eligible: true, issue};
+}
+
+/**
+ * Decides whether a pull request is the core's to have merged: `pullVerdict`, then its issue open,
+ * unassigned and an issue (not a pull request), of exactly one class among `merge.classes`, without
+ * `labels.human`, whose trusted plan names no gate; its body carrying the mark of its class, if the
+ * class has one; and its checks green. Each refusal names its reason.
+ * @param candidate - The pull request, the thread of its issue and its checks
+ * @param config - The merge, the labels and what a plan is read with
+ * @returns The verdict
+ */
+export function mergeVerdict(candidate: MergeCandidate, config: DispatcherConfig): MergeVerdict {
+  const listed = pullVerdict(candidate.pull, config);
+  if(!listed.eligible) return listed;
+  const {issue} = candidate.thread;
+  if(issue.number !== listed.issue) return refuse(`thread of #${issue.number}, branch of #${listed.issue}`);
+  const name = `issue #${issue.number}`;
+  if(issue.pull) return refuse(`${name} is a pull request`);
+  if(!issue.open) return refuse(`${name} closed`);
+  if(issue.assigned) return refuse(`${name} assigned`);
+  const classes = classesOf(issue.labels, config.labels.classes);
+  if(classes.length !== 1) return refuse(`${name} has not one class`);
+  const [issueClass] = classes;
+  const marks = config.merge?.classes ?? {};
+  if(!Object.hasOwn(marks, issueClass)) return refuse(`class ${issueClass} not merged`);
+  if(issue.labels.includes(config.labels.human)) return refuse(`${name} carries ${config.labels.human}`);
+  const gates = namedGates(candidate.thread, config);
+  if(gates === null) return refuse('no trusted Gates line');
+  if(gates.length > 0) return refuse(`gate: ${gates.join('; ')}`);
+  const mark = marks[issueClass];
+  if(mark && !mark.test(candidate.pull.body)) return refuse(`no mark of class ${issueClass}`);
+  if(candidate.checks !== 'success') return refuse(`checks ${candidate.checks}`);
+  return {eligible: true, issueClass};
+}
+
+/**
+ * One refusal.
+ * @param reason - Why the pull request is left to a person
+ * @returns The verdict
+ */
+function refuse(reason: string): {eligible: false; reason: string;} {
+  return {eligible: false, reason};
+}

@@ -2,7 +2,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {type DispatcherConfig, type DispatcherConfigInput, readConfig} from './config';
 import {HOLD_GATE, HOLD_NO_GATES, HOLD_WAITING} from './events';
 import type {GithubComment} from './github/api';
-import {holdOf, type HoldContext, type IssueThread, OUTCOME_UNTRUSTED, readThread} from './holds';
+import {holdOf, type HoldContext, type IssueThread, namedGates, OUTCOME_UNTRUSTED, readThread} from './holds';
 import {messages} from './messages';
 import type {Notifier} from './notifier';
 import {FakeGithub, type FakeGithubData, githubIssue} from './testing';
@@ -224,5 +224,20 @@ describe('a hold that fails to write', () => {
     const ctx = contextOf({failing: {addLabel: 500}});
     ctx.notifier.send = async () => ({ok: false, error: 'down'});
     expect(await holdOf(thread('The plan.'), ctx)).toEqual({outcome: HOLD_NO_GATES, detail: 'addLabel 500 addLabel failed | alert failed: down'});
+  });
+});
+
+describe('namedGates', () => {
+  const config = configOf();
+
+  it.each<[string, IssueThread, string[] | null]>([
+    ['none for a plan whose every line says none', thread('Plan.\n\nGates: none.'), []],
+    ['the gate a line names', thread('Plan.\n\nGates: deploy'), ['deploy']],
+    ['the gate a trusted amendment adds', thread('Plan.\n\nGates: none', [comment('## Amendment (2026-12-01)\n\nGates: migration')]), ['migration']],
+    ['none when an untrusted comment adds a gate', thread('Plan.\n\nGates: none', [comment('## Amendment\n\nGates: deploy', 'NONE')]), []],
+    ['null with no line', thread('Plan.'), null],
+    ['null for a plan nobody trusted wrote', thread('Plan.\n\nGates: none', [], 'NONE'), null]
+  ])('answers %s', (_name, issue, expected) => {
+    expect(namedGates(issue, config)).toEqual(expected);
   });
 });
